@@ -12,6 +12,7 @@ dependencies = [
     "uvicorn[standard]>=0.32.0",
     "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
+    "structlog>=26.1.0",
 ]
 
 # 开发期依赖：不进生产镜像
@@ -35,6 +36,8 @@ testpaths = ["tests"]        # 只在这些目录找测试
 asyncio_mode = "auto"        # async def 测试函数不需要再写 @pytest.mark.asyncio
 addopts = "-q"               # 默认安静模式，少打印无关信息
 pythonpath = ["."]           # 👈 关键点：将当前项目根目录加入到 Python 搜索路径中
+asyncio_default_fixture_loop_scope = "function"
+
 
 # ---------------------------------------------------------------- ruff
 [tool.ruff]

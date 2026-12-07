@@ -1,22 +1,33 @@
 """FastAPI 应用入口。
 
-本步（0.1）只做三件事：读取配置、创建应用、暴露一个能证明"跑起来了"的接口。
-日志规范在第 0.2 步替换为 structlog，健康检查与统一错误响应也在第 0.2 步加入，
-trace 在第 0.4 步接入。这里刻意保持最小，避免一次写太多看不懂。
+职责：
+    读取配置、装配中间件与异常处理器、挂载路由、管理生命周期。
+边界：
+    不写业务逻辑；业务逻辑放在 api/routes 与后续的 service 层。
+依赖：
+    app.core.config / app.core.logging / app.core.errors / app.core.health
 """
 
+# 让 Python 3.7～3.10 下的类型注解全部变成惰性字符串，从而避免：
+#   1. 循环导入（A 引用 B，B 又引用 A）；
+#   2. 运行时计算类型带来的性能开销。
+# 在 Python 3.11+ 这是默认行为，加这一行只是为了向下兼容。
 from __future__ import annotations
 
-import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from pydantic import BaseModel
 
+from app.api.routes.health import router as health_router
 from app.core.config import Settings, get_settings
+from app.core.errors import register_exception_handlers
+from app.core.health import ReadinessRegistry
+from app.core.logging import configure_logging, get_logger
+from app.middleware.request_id import RequestIDMiddleware
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class AppInfo(BaseModel):
@@ -27,32 +38,55 @@ class AppInfo(BaseModel):
     env: str
 
 
+# @asynccontextmanager负责将async def函数包装成「异步上下文管理器」。
+# 不加这个装饰器，lifespan接收的会是一个异步上下文管理器对象，而非所需的async def函数
+# @asynccontextmanager：把"启动前 / 关闭后"的两段逻辑包成异步上下文管理器；
+# 执行时机：FastAPI 在开始接收请求前调用 yield 之前的部分，进程收到关闭信号后执行 yield 之后的部分
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """应用生命周期。
 
-    启动时：把配置挂到 app.state（后续依赖注入从这里取），并打印一次运行环境。
+    参数：
+        app: FastAPI 实例；从 app.state.settings 取配置。
+    返回：
+        异步上下文管理器（yield 前为启动逻辑，yield 后为关闭逻辑）。
+
+    启动时：把配置挂到 app.state（后续依赖注入从这里取），初始化全局日志管道，并打印一次运行环境。
     关闭时：留一条日志，方便确认优雅停机是否生效。
+
+    AsyncGenerator-异步生成器
+        第一个 None 表示 yield 出去的值是 None（即只做暂停，不产出数据）；
+        第二个 None 表示外界不能通过 .asend() 往生成器里发东西。
     """
 
     settings: Settings = app.state.settings
-    logging.basicConfig(
-        level=settings.log_level,
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        force=True,  # 覆盖 uvicorn 默认的 root handler，避免日志重复
-    )
+
+    # 日志必须在启动最早期配置，保证后续所有启动日志都是 JSON 格式
+    configure_logging(settings)
+
     logger.info(
-        "应用启动 name=%s env=%s version=%s",
-        settings.app_name,
-        settings.app_env.value,
-        settings.app_version,
+        "应用启动",
+        env=settings.app_env.value,
+        version=settings.app_version,
+        debug=settings.app_debug,
     )
+    # 暂停生命周期函数，将控制权交还给 FastAPI 框架
+    # 然后FastAPI 开始接受 HTTP 请求，直到收到终止信号，FastAPI 开始优雅关闭
+    # 然后执行下面 [唯一目的：分割启动和关闭]
     yield
     logger.info("应用关闭")
 
 
 def create_app() -> FastAPI:
     """应用工厂。
+
+    返回：
+        已完成中间件、异常处理器、路由装配的 FastAPI 实例。
+    效果：
+        无文件或网络 IO；配置对象从缓存读取，重复调用返回同一份配置。
+    规则：
+        中间件在路由之前注册
+        异常处理器必须在应用开始接收请求前注册完毕，否则不会生效
 
     用工厂而不是直接写模块级 app，有两个好处：
     1. 测试可以为每类场景创建独立的应用实例；
@@ -65,10 +99,26 @@ def create_app() -> FastAPI:
         version=settings.app_version,
         lifespan=lifespan,
     )
+    # 把配置和就绪注册表挂到 app.state，请求处理函数通过 request.app.state 取用
     application.state.settings = settings
+    application.state.readiness = ReadinessRegistry()
+
+    # 中间件：请求进入时先分配 request_id，后续日志与错误响应都能带上它
+    application.add_middleware(RequestIDMiddleware)
+
+    # 全局异常处理器：4xx / 5xx 统一结构
+    register_exception_handlers(application)
+
+    # 探针路由
+    application.include_router(health_router)
 
     @application.get("/", response_model=AppInfo, summary="服务信息")
     async def read_root() -> AppInfo:
+        """返回服务基本信息，用于确认部署的是哪个版本。
+
+        返回：
+            服务名、版本、当前环境。
+        """
         return AppInfo(
             name=settings.app_name,
             version=settings.app_version,
