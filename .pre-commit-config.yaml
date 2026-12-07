@@ -1,0 +1,28 @@
+# 文件：.pre-commit-config.yaml
+# 提交前自动执行：Lint、格式化、类型检查。
+# 首次使用：uv run pre-commit install
+#
+# 全部用 local hooks，直接调用项目里锁定版本的 ruff / mypy，
+# 保证"你本地跑的"和"CI 跑的"是同一套版本。
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run ruff check --fix
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+
+      - id: ruff-format
+        name: ruff format
+        entry: uv run ruff format
+        language: system
+        types_or: [python, pyi]
+
+      - id: mypy
+        name: mypy
+        entry: uv run mypy app
+        language: system
+        pass_filenames: false
+        types_or: [python, pyi]

@@ -1,0 +1,60 @@
+# 文件：pyproject.toml
+# 作用：声明项目元信息、运行依赖、开发依赖，以及 ruff / mypy / pytest 的配置。
+
+[project]
+name = "agent-lab"
+version = "0.1.0"
+description = "生产级 LLM 应用学习项目：流式网关、RAG、Agent 与 Text-to-SQL"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+]
+
+# 开发期依赖：不进生产镜像
+[dependency-groups]
+dev = [
+    "httpx>=0.27.0",          # TestClient 依赖它发请求
+    "mypy>=1.13.0",           # 类型检查
+    "pre-commit>=4.0.0",      # 提交前钩子
+    "pytest>=8.3.0",          # 测试框架
+    "pytest-asyncio>=0.24.0", # 异步测试支持
+    "ruff>=0.7.0",            # 格式化 + Lint
+]
+
+[tool.uv]
+# 本项目是"应用"不是"库"：不需要构建 wheel，uv 只负责依赖与虚拟环境。
+package = false
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]        # 只在这些目录找测试
+asyncio_mode = "auto"        # async def 测试函数不需要再写 @pytest.mark.asyncio
+addopts = "-q"               # 默认安静模式，少打印无关信息
+pythonpath = ["."]           # 👈 关键点：将当前项目根目录加入到 Python 搜索路径中
+
+# ---------------------------------------------------------------- ruff
+[tool.ruff]
+line-length = 100            # 单行最长 100 字符
+target-version = "py312"     # 按 Python 3.12 的语法规则检查
+src = ["app", "tests"]
+
+[tool.ruff.lint]
+# E/F：语法错误与未使用变量；I：import 排序；UP：现代语法；B：常见 bug；
+# SIM：可简化写法；ASYNC：异步代码里的阻塞调用；N：命名规范。
+select = ["E", "F", "I", "UP", "B", "SIM", "ASYNC", "N"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]  # 把 app 当自己的包，排在内置库与第三方库之后
+
+# ---------------------------------------------------------------- mypy
+[tool.mypy]
+python_version = "3.12"
+strict = true                # 最严格模式：函数必须标类型，不许隐式 Any
+files = ["app"]              # 只检查业务代码，测试代码不进类型门槛
+plugins = ["pydantic.mypy"]  # 让 mypy 理解 pydantic 的模型构造
+warn_unused_ignores = true   # 写了 # type: ignore 却没用上，也算错误
+show_error_codes = true      # 报错带上错误码，方便查文档
