@@ -1,0 +1,101 @@
+# 文件：docker-compose.yml
+# 作用：本地与服务器的服务编排。所有端口只绑定 127.0.0.1，避免暴露到局域网。
+
+name: agent-lab
+
+services:
+  # ---------------------------------------------------------------- MySQL
+  mysql:
+    image: mysql:8.0
+    # 统一字符集：中文、emoji 都能正确存储
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpass}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-agent_lab}
+      MYSQL_USER: ${MYSQL_USER:-agent}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-devpass}
+    ports:
+      # 只映射到回环：宿主机上的应用能连，局域网里的其他机器连不上
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      # mysqladmin ping 只证明服务在响应，足够作为启动顺序判断
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p${MYSQL_ROOT_PASSWORD:-rootpass} --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      # 首次启动要初始化数据目录，给足 30 秒
+      start_period: 30s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- Redis
+  redis:
+    image: redis:7-alpine
+    # appendonly yes：开启 AOF，容器重启后数据不丢（生产必须）
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-devpass}"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-devpass} ping | grep PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # --------------------------------------------------------------- Qdrant
+  qdrant:
+    image: qdrant/qdrant:v1.12.4
+    ports:
+      - "127.0.0.1:6333:6333"  # HTTP API
+      - "127.0.0.1:6334:6334"  # gRPC
+    volumes:
+      - qdrant-data:/qdrant/storage
+    healthcheck:
+      # 镜像里没有 curl，用 bash 的 /dev/tcp 探测端口：能建立连接即视为健康
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/6333'"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # ------------------------------------------------------------------ API
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    # 读取 .env 里的 DeepSeek Key、日志级别等
+    env_file:
+      - .env
+    environment:
+      # 容器内必须用服务名，不能用 127.0.0.1；environment 优先级高于 env_file
+      MYSQL_HOST: mysql
+      REDIS_HOST: redis
+      QDRANT_URL: http://qdrant:6333
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      # 等依赖"健康"而不只是"启动"，否则应用会在 MySQL 初始化期间疯狂重连
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)\""]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+volumes:
+  # 命名卷：数据放在 Docker 管理的卷里，容器删了数据还在
+  mysql-data:
+  redis-data:
+  qdrant-data:

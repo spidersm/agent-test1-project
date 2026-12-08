@@ -45,7 +45,7 @@ def configure_logging(settings: Settings) -> None:
     返回：
         无。
 
-    副作用：
+    作用：
         1. 向 root logger 挂一个 JSON formatter 的 StreamHandler；
         2. 清空 uvicorn / httpx 自带 handler，并让它们冒泡到 root；
         3. 修改 structlog 的全局配置（进程级，影响所有 logger）。

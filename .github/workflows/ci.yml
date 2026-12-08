@@ -1,0 +1,62 @@
+# 文件：.github/workflows/ci.yml
+# 作用：每次 push / PR 自动跑代码检查与镜像构建。
+
+name: ci
+
+# 不限定分支：任何分支的 push 与 PR 都跑，避免默认分支不是 main 时流水线不触发
+on:
+  push:
+  pull_request:
+
+jobs:
+  # ---------------------------------------------------------------- 代码检查
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 安装 uv（带依赖缓存）
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      # --frozen：严格按 uv.lock 安装，锁文件与 pyproject 不一致时直接失败
+      - name: 安装依赖
+        run: uv sync --frozen
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: 格式检查
+        run: uv run ruff format --check .
+
+      - name: 类型检查
+        run: uv run mypy app
+
+      - name: 单元测试
+        run: uv run pytest
+
+  # ---------------------------------------------------------------- 镜像构建
+  build:
+    # 代码检查不过就不构建镜像，省时间也省 CI 额度
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 构建镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/api.Dockerfile
+          # CI 只验证能构建，不推送；推送在 5.4 部署步骤再做
+          push: false
+          tags: agent-lab:ci
+          # 复用上一次构建的层缓存，第二次构建通常 20 秒内完成
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

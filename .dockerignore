@@ -1,0 +1,24 @@
+# 文件：.dockerignore
+# 作用：减少发送给 Docker daemon 的上下文体积，同时避免把密钥打进镜像。
+
+.git
+.github
+.venv
+.env
+.env.*
+!.env.example
+
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+
+tests
+evals
+docs
+web
+deploy
+
+*.md
+!README.md

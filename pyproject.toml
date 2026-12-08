@@ -13,6 +13,11 @@ dependencies = [
     "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
     "structlog>=26.1.0",
+    "sqlalchemy[asyncio]>=2.1.10",
+    "asyncmy>=0.2.18",
+    "redis>=8.2.0",
+    "qdrant-client>=1.20.0",
+    "cryptography>=51.0.1",
 ]
 
 # 开发期依赖：不进生产镜像

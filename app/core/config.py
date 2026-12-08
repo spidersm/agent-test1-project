@@ -2,11 +2,12 @@
 
 设计原则：
 1. 所有配置只从环境变量（以及本地 .env 文件）读取，代码里不出现硬编码的密钥；
-2. 配置是强类型对象：类型错、取值范围错、组合关系错，都在启动时直接失败，
-   而不是运行到一半才炸；
-3. Key 按用途拆分（dev / staging / online / batch / standby），启动时按当前环境校验，
-   缺哪把就明确报出哪一把（见计划文档 2.4 节）；
+2. 配置是强类型对象：类型错、取值范围错、组合关系错，都在启动时直接失败；
+3. Key 按用途拆分（dev / staging / online / batch / standby），启动时按当前环境校验；
 4. 密钥一律用 SecretStr 承载，打印、日志、异常信息里都不会出现明文。
+
+边界：
+    不读数据库、不读远程配置中心；配置只来自环境变量与 .env。
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class AppEnv(StrEnum):
-    """运行环境。不同环境对 Key 的要求不同。"""
+    """运行环境。不同环境对 Key 与密码的要求不同。"""
 
     DEV = "dev"
     STAGING = "staging"
@@ -42,19 +43,19 @@ class Settings(BaseSettings):
     """全部配置项。
 
     字段名小写，对应的环境变量名自动大写且大小写不敏感，
-    例如字段 deepseek_api_key_dev 对应环境变量 DEEPSEEK_API_KEY_DEV。
+    例如字段 mysql_host 对应环境变量 MYSQL_HOST。
     """
 
     model_config = SettingsConfigDict(
         env_file=".env",  # 本地开发读 .env；线上用真实环境变量覆盖
         env_file_encoding="utf-8",
         case_sensitive=False,
-        extra="ignore",  # .env 里多出来的变量不影响启动
+        extra="ignore",  # .env 里多出来的变量（如 MYSQL_ROOT_PASSWORD）不影响启动
     )
 
     # ------------------------------ 应用 ------------------------------
     app_name: str = "agent-lab"
-    app_version: str = "0.1.0"
+    app_version: str = "0.3.0"
     app_env: AppEnv = AppEnv.DEV
     app_debug: bool = False
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
@@ -77,6 +78,25 @@ class Settings(BaseSettings):
     deepseek_timeout_total_s: float = Field(default=90.0, gt=0, le=600)
     deepseek_max_retries: int = Field(default=2, ge=0, le=5)
 
+    # ------------------------------ MySQL ----------------------------
+    mysql_host: str = "127.0.0.1"
+    mysql_port: int = Field(default=3306, ge=1, le=65535)
+    mysql_user: str = "agent"
+    mysql_password: SecretStr = SecretStr("")
+    mysql_database: str = "agent_lab"
+    # 连接池大小：每个 worker 一份，调大前先算 "worker 数 × 池大小 < 数据库 max_connections"
+    mysql_pool_size: int = Field(default=10, ge=1, le=50)
+
+    # ------------------------------ Redis ----------------------------
+    redis_host: str = "127.0.0.1"
+    redis_port: int = Field(default=6379, ge=1, le=65535)
+    redis_password: SecretStr = SecretStr("")
+    redis_db: int = Field(default=0, ge=0, le=15)
+
+    # ------------------------------ Qdrant ---------------------------
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_api_key: SecretStr | None = None
+
     @model_validator(mode="after")
     def _validate(self) -> Settings:
         """跨字段校验：数值关系 + 当前环境必需的 Key。"""
@@ -91,7 +111,14 @@ class Settings(BaseSettings):
         if self.app_env is AppEnv.PROD and self.app_debug:
             raise ValueError("生产环境（APP_ENV=prod）必须关闭 APP_DEBUG")
 
-        # 3) 当前环境缺哪把 Key，就报哪把
+        # 3) 生产环境必须给依赖设置密码：空密码的数据库在公网等同于门户大开
+        if self.app_env is AppEnv.PROD:
+            if _is_blank(self.mysql_password):
+                raise ValueError("生产环境必须设置 MYSQL_PASSWORD")
+            if _is_blank(self.redis_password):
+                raise ValueError("生产环境必须设置 REDIS_PASSWORD")
+
+        # 4) 当前环境缺哪把 Key，就报哪把
         missing = [
             name.upper() for name in _REQUIRED_KEYS[self.app_env] if _is_blank(getattr(self, name))
         ]
@@ -112,6 +139,11 @@ class Settings(BaseSettings):
 def _is_blank(secret: SecretStr | None) -> bool:
     """空值判断：None 与空字符串都算缺失。
 
+    参数：
+        secret: 待判断的密钥字段。
+
+    返回：
+        缺失返回 True，否则 False。
     .env 里写了 DEEPSEEK_API_KEY_DEV= 这种空值，等价于没写，必须报错。
     """
 
@@ -123,6 +155,13 @@ def _is_blank(secret: SecretStr | None) -> bool:
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """进程内只构造一次配置对象（配置在启动后不应变化）。
+
+    返回：
+        Settings 单例。
+
+    作用：
+        第一次调用会读取环境变量与 .env；后续调用直接返回缓存。
+        测试里用 get_settings.cache_clear() 重置。
 
     测试里用 get_settings.cache_clear() 重置缓存，模拟重新启动。
     """

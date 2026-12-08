@@ -1,7 +1,7 @@
 """FastAPI 应用入口。
 
 职责：
-    读取配置、装配中间件与异常处理器、挂载路由、管理生命周期。
+    读取配置、装配中间件与异常处理器、创建依赖客户端、注册就绪检查、挂载路由、管理生命周期。
 边界：
     不写业务逻辑；业务逻辑放在 api/routes 与后续的 service 层。
 依赖：
@@ -16,15 +16,19 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from functools import partial
 
 from fastapi import FastAPI
 from pydantic import BaseModel
 
 from app.api.routes.health import router as health_router
-from app.core.config import Settings, get_settings
+from app.core.config import AppEnv, Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.health import ReadinessRegistry
 from app.core.logging import configure_logging, get_logger
+from app.infra.mysql import check_mysql, create_mysql_engine
+from app.infra.qdrant import check_qdrant, create_qdrant
+from app.infra.redis import check_redis, create_redis
 from app.middleware.request_id import RequestIDMiddleware
 
 logger = get_logger(__name__)
@@ -51,6 +55,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     返回：
         异步上下文管理器（yield 前为启动逻辑，yield 后为关闭逻辑）。
 
+    作用：
+        - 启动：初始化日志、创建依赖客户端、注册就绪检查；
+        - 关闭：按创建的逆序释放客户端，避免连接泄漏。
     启动时：把配置挂到 app.state（后续依赖注入从这里取），初始化全局日志管道，并打印一次运行环境。
     关闭时：留一条日志，方便确认优雅停机是否生效。
 
@@ -64,6 +71,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # 日志必须在启动最早期配置，保证后续所有启动日志都是 JSON 格式
     configure_logging(settings)
 
+    # 三个客户端都是惰性的：这里只是构造对象，不会产生网络连接
+    app.state.mysql = create_mysql_engine(settings)
+    app.state.redis = create_redis(settings)
+    app.state.qdrant = create_qdrant(settings)
+
+    # test 环境不注册真实依赖检查：单测不依赖外部服务，CI 也不需要起中间件
+    if settings.app_env is not AppEnv.TEST:
+        registry: ReadinessRegistry = app.state.readiness
+        # partial 把"带参数的检查函数"包装成"无参协程函数"，符合 CheckFunc 签名
+        registry.register("mysql", partial(check_mysql, app.state.mysql))
+        registry.register("redis", partial(check_redis, app.state.redis))
+        registry.register("qdrant", partial(check_qdrant, app.state.qdrant))
+
     logger.info(
         "应用启动",
         env=settings.app_env.value,
@@ -74,6 +94,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # 然后FastAPI 开始接受 HTTP 请求，直到收到终止信号，FastAPI 开始优雅关闭
     # 然后执行下面 [唯一目的：分割启动和关闭]
     yield
+
+    # 逆序释放：后创建的先关，避免关闭过程中的调用依赖已关闭的资源
+    await app.state.qdrant.close()
+    await app.state.redis.aclose()
+    await app.state.mysql.dispose()
+
     logger.info("应用关闭")
 
 
