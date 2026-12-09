@@ -1,10 +1,11 @@
 """配置校验的单元测试。
 
-覆盖四类真实会踩的坑：
+覆盖五类真实会踩的坑：
 1. 缺 Key 必须启动失败，并且要报出"缺哪一把"；
 2. 生产环境三把 Key 必须齐全；
-3. 超时的三个数值必须满足大小关系；
-4. 密钥不能出现在 repr / 日志里。
+3. 生产环境必须给 MySQL 与 Redis 设置密码；
+4. 超时的三个数值必须满足大小关系；
+5. 密钥不能出现在 repr / 日志里。
 """
 
 from __future__ import annotations
@@ -52,6 +53,8 @@ def test_prod_requires_three_keys() -> None:
         Settings(
             _env_file=None,
             app_env="prod",
+            mysql_password="db-pass",
+            redis_password="redis-pass",
             deepseek_api_key_online="sk-online",
             deepseek_api_key_batch="sk-batch",
         )
@@ -65,6 +68,8 @@ def test_prod_with_all_keys_passes() -> None:
     settings = Settings(
         _env_file=None,
         app_env="prod",
+        mysql_password="db-pass",
+        redis_password="redis-pass",
         deepseek_api_key_online="sk-online",
         deepseek_api_key_batch="sk-batch",
         deepseek_api_key_standby="sk-standby",
@@ -81,12 +86,29 @@ def test_prod_rejects_debug() -> None:
             _env_file=None,
             app_env="prod",
             app_debug=True,
+            mysql_password="db-pass",
+            redis_password="redis-pass",
             deepseek_api_key_online="sk-online",
             deepseek_api_key_batch="sk-batch",
             deepseek_api_key_standby="sk-standby",
         )
 
     assert "APP_DEBUG" in str(exc_info.value)
+
+
+def test_prod_requires_db_passwords() -> None:
+    """生产环境缺 MySQL / Redis 密码时必须失败。"""
+
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            _env_file=None,
+            app_env="prod",
+            deepseek_api_key_online="sk-online",
+            deepseek_api_key_batch="sk-batch",
+            deepseek_api_key_standby="sk-standby",
+        )
+
+    assert "MYSQL_PASSWORD" in str(exc_info.value)
 
 
 def test_timeout_order_is_enforced() -> None:
