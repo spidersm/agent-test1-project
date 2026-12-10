@@ -19,6 +19,7 @@ import sys
 from typing import Any, Final
 
 import structlog
+from opentelemetry import trace as otel_trace
 
 from app.core.config import Settings
 
@@ -33,6 +34,35 @@ _THIRD_PARTY_LOGGERS: Final[tuple[str, ...]] = (
 # 给本模块挂上去的 handler 打个标记，重复初始化时只移除自己挂的那个，
 # 避免误删 pytest、gunicorn 等外部环境挂上的 handler
 _HANDLER_MARKER: Final[str] = "_agent_lab_json_handler"
+
+
+def add_trace_context(
+    logger: Any,
+    method_name: str,
+    event_dict: dict[str, Any],
+) -> dict[str, Any]:
+    """把当前 span 的 trace_id / span_id 注入日志事件。
+
+    参数：
+        logger: structlog 传入的 logger 对象；本函数不使用。
+        method_name: 日志方法名（info / warning ...）；本函数不使用。
+        event_dict: 本次日志的事件字典，会被原地补充字段。
+
+    返回：
+        补充了 trace_id / span_id 的事件字典；没有活动 span 时原样返回。
+
+    规则：
+        - trace_id 是 32 位十六进制，与 Langfuse 里看到的完全一致；
+        - 只在 span 有效时添加，避免写入全 0 的假 ID。
+
+    副作用：无，纯字典处理。
+    """
+
+    span_context = otel_trace.get_current_span().get_span_context()
+    if span_context.is_valid:
+        event_dict["trace_id"] = format(span_context.trace_id, "032x")
+        event_dict["span_id"] = format(span_context.span_id, "016x")
+    return event_dict
 
 
 def configure_logging(settings: Settings) -> None:
@@ -60,6 +90,8 @@ def configure_logging(settings: Settings) -> None:
     shared_processors: list[Any] = [
         # 把 contextvars 里的 request_id 合并进事件字典（并发安全：每个协程独立）
         structlog.contextvars.merge_contextvars,
+        # 把当前 span 的 trace_id / span_id 注入事件字典，挂载 trace_id processor
+        add_trace_context,
         # 注入 logger 名（模块名），例如 app.api.routes.health
         structlog.stdlib.add_logger_name,
         # 注入小写级别字段：info / warning / error

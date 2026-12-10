@@ -18,6 +18,12 @@ dependencies = [
     "redis>=8.2.0",
     "qdrant-client>=1.20.0",
     "cryptography>=51.0.1",
+    "opentelemetry-sdk>=1.46.1",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "opentelemetry-instrumentation-fastapi>=0.67b1",
+    "opentelemetry-instrumentation-httpx>=0.67b1",
+    "opentelemetry-instrumentation-redis>=0.67b1",
+    "opentelemetry-instrumentation-sqlalchemy>=0.67b1",
 ]
 
 # 开发期依赖：不进生产镜像

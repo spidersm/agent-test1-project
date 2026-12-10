@@ -1,11 +1,11 @@
 """FastAPI 应用入口。
 
 职责：
-    读取配置、装配中间件与异常处理器、创建依赖客户端、注册就绪检查、挂载路由、管理生命周期。
+    读取配置、装配中间件与异常处理器、创建依赖客户端、注册就绪检查、挂载路由、初始化追踪、管理生命周期。
 边界：
-    不写业务逻辑；业务逻辑放在 api/routes 与后续的 service 层。
+    不写业务逻辑；不建立数据库连接（客户端是惰性的）；业务逻辑放在 api/routes 与后续的 service 层。
 依赖：
-    app.core.config / app.core.logging / app.core.errors / app.core.health
+    app.core.*、app.infra.*、app.observability.*、app.middleware.*、app.api.routes.*
 """
 
 # 让 Python 3.7～3.10 下的类型注解全部变成惰性字符串，从而避免：
@@ -30,6 +30,7 @@ from app.infra.mysql import check_mysql, create_mysql_engine
 from app.infra.qdrant import check_qdrant, create_qdrant
 from app.infra.redis import check_redis, create_redis
 from app.middleware.request_id import RequestIDMiddleware
+from app.observability.tracing import instrument_sqlalchemy, setup_tracing
 
 logger = get_logger(__name__)
 
@@ -56,8 +57,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         异步上下文管理器（yield 前为启动逻辑，yield 后为关闭逻辑）。
 
     作用：
-        - 启动：初始化日志、创建依赖客户端、注册就绪检查；
-        - 关闭：按创建的逆序释放客户端，避免连接泄漏。
+        - 启动：初始化日志、创建依赖客户端、注册就绪检查、给引擎挂 SQL 埋点；
+        - 关闭：按创建的逆序释放客户端，避免连接泄漏，并 flush 追踪数据。
     启动时：把配置挂到 app.state（后续依赖注入从这里取），初始化全局日志管道，并打印一次运行环境。
     关闭时：留一条日志，方便确认优雅停机是否生效。
 
@@ -75,6 +76,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.mysql = create_mysql_engine(settings)
     app.state.redis = create_redis(settings)
     app.state.qdrant = create_qdrant(settings)
+
+    # SQL 埋点必须等引擎创建之后再挂
+    tracer_provider = app.state.tracer_provider
+    if tracer_provider is not None:
+        instrument_sqlalchemy(tracer_provider, app.state.mysql)
 
     # test 环境不注册真实依赖检查：单测不依赖外部服务，CI 也不需要起中间件
     if settings.app_env is not AppEnv.TEST:
@@ -100,6 +106,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await app.state.redis.aclose()
     await app.state.mysql.dispose()
 
+    # 关闭追踪：flush 缓冲区里的 span，再停导出线程
+    if tracer_provider is not None:
+        tracer_provider.shutdown()
+
     logger.info("应用关闭")
 
 
@@ -107,9 +117,10 @@ def create_app() -> FastAPI:
     """应用工厂。
 
     返回：
-        已完成中间件、异常处理器、路由装配的 FastAPI 实例。
+        已完成中间件、异常处理器、路由装配的 FastAPI 实例、就绪注册表、追踪装配的实例。
     效果：
         无文件或网络 IO；配置对象从缓存读取，重复调用返回同一份配置。
+        追踪启用时会向 FastAPI 注入一层中间件，并修改全局 tracer provider。
     规则：
         中间件在路由之前注册
         异常处理器必须在应用开始接收请求前注册完毕，否则不会生效
@@ -138,13 +149,22 @@ def create_app() -> FastAPI:
     # 探针路由
     application.include_router(health_router)
 
+    # 追踪必须在应用开始接收请求前初始化：instrument_app 会给应用加中间件。
+    # 放在最后注册，让它成为最外层中间件，span 才能覆盖整个请求。
+    application.state.tracer_provider = setup_tracing(application, settings)
+
     @application.get("/", response_model=AppInfo, summary="服务信息")
     async def read_root() -> AppInfo:
         """返回服务基本信息，用于确认部署的是哪个版本。
 
         返回：
             服务名、版本、当前环境。
+        作用：
+            写一条 info 日志，用于验证日志与 trace 的 trace_id 是否一致。
         """
+        # 根路径增加一条日志
+        logger.info("root_requested", env=settings.app_env.value)
+
         return AppInfo(
             name=settings.app_name,
             version=settings.app_version,

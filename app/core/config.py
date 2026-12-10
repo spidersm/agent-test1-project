@@ -55,7 +55,7 @@ class Settings(BaseSettings):
 
     # ------------------------------ 应用 ------------------------------
     app_name: str = "agent-lab"
-    app_version: str = "0.3.0"
+    app_version: str = "0.4.0"
     app_env: AppEnv = AppEnv.DEV
     app_debug: bool = False
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
@@ -97,6 +97,17 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_api_key: SecretStr | None = None
 
+    # ----------------------------- 可观测 ----------------------------
+    # 总开关：没有 Langfuse 账号时设为 false，应用照常运行，只是不产生 trace
+    otel_enabled: bool = True
+    otel_service_name: str = "agent-lab"
+    # Langfuse Cloud 的 OTLP 入口；5.4 自托管时改成 http://langfuse-web:3000/api/public/otel
+    otel_exporter_otlp_endpoint: str = "https://cloud.langfuse.com/api/public/otel/v1/traces"
+    # 头部采样比：开发 1.0，生产 0.1
+    otel_sample_ratio: float = Field(default=1.0, gt=0.0, le=1.0)
+    langfuse_public_key: SecretStr = SecretStr("")
+    langfuse_secret_key: SecretStr = SecretStr("")
+
     @model_validator(mode="after")
     def _validate(self) -> Settings:
         """跨字段校验：数值关系 + 当前环境必需的 Key。"""
@@ -118,7 +129,14 @@ class Settings(BaseSettings):
             if _is_blank(self.redis_password):
                 raise ValueError("生产环境必须设置 REDIS_PASSWORD")
 
-        # 4) 当前环境缺哪把 Key，就报哪把
+        # 4) 生产环境必须给 Langfuse 密钥：否则打开 otel 却把 trace 全发到 401
+        if self.app_env is AppEnv.PROD and self.otel_enabled:
+            if _is_blank(self.langfuse_public_key):
+                raise ValueError("生产环境必须设置 LANGFUSE_PUBLIC_KEY")
+            if _is_blank(self.langfuse_secret_key):
+                raise ValueError("生产环境必须设置 LANGFUSE_SECRET_KEY")
+
+        # 5) 当前环境缺哪把 Key，就报哪把
         missing = [
             name.upper() for name in _REQUIRED_KEYS[self.app_env] if _is_blank(getattr(self, name))
         ]
