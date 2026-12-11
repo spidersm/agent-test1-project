@@ -1,0 +1,606 @@
+# 文件：app/llm/client.py
+"""DeepSeek 客户端。
+
+职责：
+    1) 分层超时（连接 / 读 / 总）；
+    2) 只对可重试错误做退避重试；
+    3) 从 usage 提取 token 与缓存命中，算出成本；
+    4) 401 时自动切到备用 Key；
+    5) 提供非流式 chat() 与流式 stream_chat()。
+
+边界：
+    不做 prompt 拼装（1.4）；不做熔断（1.5）；不做 SSE 编码（app.llm.stream）。
+
+依赖：
+    openai SDK（兼容 DeepSeek）、app.llm.*、app.core.*。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import time
+from collections.abc import AsyncGenerator, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import StrEnum
+
+import httpx2
+import openai
+from openai import AsyncOpenAI, AsyncStream
+from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessageParam
+from openai.types.completion_usage import CompletionUsage
+
+from app.core.config import Settings
+from app.core.errors import (
+    InsufficientBalanceError,
+    InvalidArgumentError,
+    ServiceDegradedError,
+    UpstreamTimeoutError,
+)
+from app.core.logging import get_logger
+from app.llm.keyring import ApiKey, KeyPurpose, Keyring
+from app.llm.stream import StreamChunk
+from app.llm.usage import TokenUsage, estimate_cost
+
+logger = get_logger(__name__)
+
+# 退避参数：0.5s 起步，翻倍，最多 8s；再加 0–0.3s 抖动打散重试风暴
+_RETRY_BASE_S = 0.5
+_RETRY_MAX_S = 8.0
+_RETRY_JITTER_S = 0.3
+
+
+class FailureKind(StrEnum):
+    """上游失败的内部归类。
+
+    为什么要自己归类而不直接用 openai 的异常类型：
+        SDK 的异常类型依赖它内部的 HTTP 库版本；把重试策略绑死在 SDK 类型上，
+        换版本或换 HTTP 库就会连带改业务代码。归类之后，重试逻辑只认这几种 kind，
+        测试也可以直接构造，不需要真的发 HTTP。
+    """
+
+    AUTH = "auth"
+    RATE_LIMIT = "rate_limit"
+    TIMEOUT = "timeout"
+    CONNECTION = "connection"
+    SERVER = "server"
+    CLIENT = "client"
+
+
+class UpstreamFailureError(Exception):
+    """SDK 异常的统一内部表示。
+
+    Attributes:
+        kind: 失败类别，决定重试还是换 Key。
+        status: HTTP 状态码；连接类失败没有状态码，为 None。
+        retry_after: 上游建议的等待秒数；没有该响应头时为 None。
+    """
+
+    def __init__(
+        self,
+        kind: FailureKind,
+        *,
+        status: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        """构造一个上游失败。
+
+        参数：
+            kind: 失败类别。
+            status: HTTP 状态码，可选。
+            retry_after: 上游建议的等待秒数，可选。
+        """
+
+        super().__init__(kind.value)
+        self.kind = kind
+        self.status = status
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True)
+class ChatResult:
+    """一次非流式调用的结果。
+
+    Attributes:
+        content: 模型返回的文本；无内容时为空字符串。
+        model: 上游返回的模型名，用于查价。
+        key_alias: 本次使用的 Key 别名，用于成本归因。
+        usage: token 用量。
+        cost_cny: 本次调用成本（人民币）。
+        latency_ms: 从发起到拿到的总耗时（毫秒）。
+    """
+
+    content: str
+    model: str
+    key_alias: str
+    usage: TokenUsage
+    cost_cny: Decimal
+    latency_ms: int
+
+
+class DeepSeekClient:
+    """DeepSeek 非流式客户端。
+
+    一个进程建一个实例即可：内部持有 httpx 连接池，每次调用通过
+    with_options 换 Key，不重建连接。
+    """
+
+    def __init__(self, settings: Settings, *, keyring: Keyring | None = None) -> None:
+        """创建客户端。
+
+        参数：
+            settings: 应用配置，提供 base_url / model / 超时 / 重试次数。
+            keyring: 可选注入，测试时可传入预置 Key 的 Keyring。
+
+        副作用：
+            构造 AsyncOpenAI 时会创建 httpx 连接池；进程退出前应调用 aclose()。
+        """
+
+        self._settings = settings
+        self._keyring = keyring or Keyring(settings)
+
+        self._client = AsyncOpenAI(
+            # 这里的 key 只是占位：真实 key 每次请求由 keyring 提供
+            api_key="placeholder",
+            base_url=settings.deepseek_base_url,
+            # 用 4 元组而不是 httpx.Timeout 实例：
+            # 元组含义是 (connect, read, write, pool)，SDK 会用它自己的 httpx 转成 Timeout。
+            # 直接传某个版本的 Timeout 实例，会在 SDK 依赖的 httpx 版本不同时报类型错误。
+            timeout=httpx2.Timeout(
+                connect=settings.deepseek_timeout_connect_s,
+                read=settings.deepseek_timeout_read_s,
+                write=settings.deepseek_timeout_read_s,
+                pool=settings.deepseek_timeout_connect_s,
+            ),
+            # 重试由本类负责；SDK 若也重试会放大调用次数、干扰退避
+            max_retries=0,
+        )
+
+    @property
+    def keyring(self) -> Keyring:
+        """暴露 Key 池，便于上层观察 Key 状态。"""
+
+        return self._keyring
+
+    async def aclose(self) -> None:
+        """关闭底层连接池。
+
+        返回：
+            无。
+
+        规则：
+            进程退出或应用关闭时调用；之后再调用 chat 会失败。
+        """
+
+        await self._client.close()
+
+    async def chat(
+        self,
+        messages: Sequence[ChatCompletionMessageParam],
+        *,
+        purpose: KeyPurpose = KeyPurpose.ONLINE,
+        temperature: float = 0.2,
+    ) -> ChatResult:
+        """发一次非流式对话请求。
+
+        参数：
+            messages: OpenAI 格式的消息列表，至少包含一条 user 消息。
+            purpose: 使用哪一类 Key；缺省用在线 Key。
+            temperature: 采样温度，0–2；排障类场景用低温度。
+
+        返回：
+            ChatResult，包含内容、用量、成本、耗时与 Key 别名。
+
+        异常：
+            InvalidArgumentError: 上游返回 4xx（参数问题），不重试。
+            InsufficientBalanceError: 上游返回 402，余额不足，不重试。
+            UpstreamTimeoutError: 重试耗尽仍超时。
+            ServiceDegradedError: 没有可用 Key，或重试耗尽仍失败。
+        """
+
+        attempts = self._settings.deepseek_max_retries + 1
+        started = time.perf_counter()
+        # 总预算：从进入 chat 开始计时，重试与等待都算在里面
+        deadline = time.monotonic() + self._settings.deepseek_timeout_total_s
+        last_error: Exception | None = None
+        timed_out = False
+
+        for attempt in range(attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # 预算耗尽也属于超时，交给循环后的分支统一抛 UpstreamTimeoutError
+                timed_out = True
+                break
+
+            # 每一轮都重新取 Key：401 之后 invalidate 会让下一轮拿到 standby
+            key = self._keyring.get(purpose)
+
+            try:
+                completion = await asyncio.wait_for(
+                    self._request(key, messages, temperature),
+                    timeout=remaining,
+                )
+            except TimeoutError as exc:
+                # wait_for 到点：总预算耗尽，不再重试
+                last_error = exc
+                timed_out = True
+                break
+            except UpstreamFailureError as failure:
+                if failure.kind is FailureKind.AUTH:
+                    # 401/403：Key 不可用，换下一把；本次不计入退避
+                    self._keyring.invalidate(key, reason="401")
+                    last_error = failure
+                    continue
+
+                if failure.kind is FailureKind.CLIENT:
+                    if failure.status == 402:
+                        raise InsufficientBalanceError("模型额度不足，请联系管理员") from failure
+                    # 其余 4xx 是请求本身的问题，重试没有意义，也不要把上游原文透给用户
+                    logger.warning(
+                        "llm_request_rejected",
+                        status=failure.status,
+                        key_alias=key.alias,
+                    )
+                    raise InvalidArgumentError("模型请求不合法，请检查输入") from failure
+
+                # 超时 / 限流 / 连接中断 / 5xx：可重试
+                if failure.kind is FailureKind.TIMEOUT:
+                    timed_out = True
+                last_error = failure
+                await self._sleep_before_retry(
+                    attempt,
+                    retry_after=failure.retry_after,
+                    budget_s=remaining,
+                )
+                continue
+
+            # 成功即恢复：清掉该 Key 可能存在的冷却记录
+            self._keyring.mark_healthy(key)
+            return self._to_result(completion, key, started)
+
+        if timed_out:
+            raise UpstreamTimeoutError("模型响应超时，请稍后重试") from last_error
+        raise ServiceDegradedError("模型服务暂时不可用，请稍后重试") from last_error
+
+    async def stream_chat(
+        self,
+        messages: Sequence[ChatCompletionMessageParam],
+        *,
+        purpose: KeyPurpose = KeyPurpose.ONLINE,
+        temperature: float = 0.2,
+    ) -> AsyncGenerator[StreamChunk, None]:
+        """发一次流式对话请求。
+
+        参数：
+            messages: 消息列表。
+            purpose: 使用哪一类 Key。
+            temperature: 采样温度。
+
+        返回：
+            异步迭代器，逐段产出 StreamChunk；最后一段可能带 usage。
+
+        异常：
+            InvalidArgumentError / InsufficientBalanceError
+             / UpstreamTimeoutError / ServiceDegradedError:
+                只在"建立流"阶段抛出；一旦开始产出，就不再抛这些异常。
+
+        规则：
+            只有第一个 chunk 之前可以重试；已经开始产出后不再重试，
+            因为客户端已经看到部分内容，重来会导致重复文本。
+        """
+
+        stream, key = await self._open_stream(messages, purpose, temperature)
+        completed = False
+
+        try:
+            async for chunk in stream:
+                if chunk.usage is not None:
+                    yield StreamChunk(usage=_to_token_usage(chunk.usage))
+
+                if not chunk.choices:
+                    continue
+
+                choice = chunk.choices[0]
+                delta = choice.delta.content or ""
+                if delta:
+                    yield StreamChunk(delta=delta, finish_reason=choice.finish_reason)
+
+            completed = True
+        finally:
+            # 无论正常结束、异常还是被取消，都必须关闭上游流：
+            # 否则模型会继续生成、继续计费，连接也会泄漏
+            await stream.close()
+            if completed:
+                self._keyring.mark_healthy(key)
+
+    async def _open_stream(
+        self,
+        messages: Sequence[ChatCompletionMessageParam],
+        purpose: KeyPurpose,
+        temperature: float,
+    ) -> tuple[AsyncStream[ChatCompletionChunk], ApiKey]:
+        """建立流（不含读取），失败时按与非流式相同的策略重试。
+
+        参数：
+            messages: 消息列表。
+            purpose: 使用哪一类 Key。
+            temperature: 采样温度。
+
+        返回：
+            (上游流, 本次使用的 Key)。
+
+        异常：
+            与 chat() 一致：重试耗尽后抛 UpstreamTimeoutError / ServiceDegradedError。
+
+        规则：
+            重试只覆盖"建流"这一步；已经开始读 chunk 之后不能再换 Key 重来。
+        """
+
+        attempts = self._settings.deepseek_max_retries + 1
+        # 单调始终值(不会倒退的时钟)为基准
+        deadline = time.monotonic() + self._settings.deepseek_timeout_total_s
+        last_error: Exception | None = None
+        timed_out = False
+
+        for attempt in range(attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+
+            key = self._keyring.get(purpose)
+
+            try:
+                stream = await asyncio.wait_for(
+                    self._create_stream(key, messages, temperature),
+                    timeout=remaining,
+                )
+            except TimeoutError as exc:
+                last_error = exc
+                timed_out = True
+                break
+            except UpstreamFailureError as failure:
+                if failure.kind is FailureKind.AUTH:
+                    self._keyring.invalidate(key, reason="401")
+                    last_error = failure
+                    continue
+
+                if failure.kind is FailureKind.CLIENT:
+                    if failure.status == 402:
+                        raise InsufficientBalanceError("模型额度不足，请联系管理员") from failure
+                    logger.warning(
+                        "llm_stream_rejected",
+                        status=failure.status,
+                        key_alias=key.alias,
+                    )
+                    raise InvalidArgumentError("模型请求不合法，请检查输入") from failure
+
+                if failure.kind is FailureKind.TIMEOUT:
+                    timed_out = True
+                last_error = failure
+                await self._sleep_before_retry(
+                    attempt,
+                    retry_after=failure.retry_after,
+                    budget_s=remaining,
+                )
+                continue
+
+            return stream, key
+
+        if timed_out:
+            raise UpstreamTimeoutError("模型响应超时，请稍后重试") from last_error
+        raise ServiceDegradedError("模型服务暂时不可用，请稍后重试") from last_error
+
+    async def _request(
+        self,
+        key: ApiKey,
+        messages: Sequence[ChatCompletionMessageParam],
+        temperature: float,
+    ) -> ChatCompletion:
+        """用指定 Key 发一次请求（不含重试）。
+
+        参数：
+            key: 本次使用的 Key。
+            messages: 消息列表。
+            temperature: 采样温度。
+
+        返回：
+            OpenAI 兼容的 ChatCompletion 对象。
+
+        副作用：
+            发起一次 HTTP 请求；SDK 的异常统一包装成 UpstreamFailureError，由 chat() 按类别处理。
+        """
+
+        # with_options：复用连接池，只替换鉴权头
+        client = self._client.with_options(api_key=key.secret)
+
+        try:
+            return await client.chat.completions.create(
+                model=self._settings.deepseek_model,
+                messages=list(messages),
+                temperature=temperature,
+            )
+        except openai.AuthenticationError as exc:
+            raise UpstreamFailureError(FailureKind.AUTH, status=401) from exc
+        except openai.RateLimitError as exc:
+            raise UpstreamFailureError(
+                FailureKind.RATE_LIMIT,
+                status=429,
+                retry_after=_retry_after_seconds(exc),
+            ) from exc
+        except openai.APITimeoutError as exc:
+            raise UpstreamFailureError(FailureKind.TIMEOUT) from exc
+        except openai.APIConnectionError as exc:
+            raise UpstreamFailureError(FailureKind.CONNECTION) from exc
+        except openai.APIStatusError as exc:
+            # 5xx 归为服务端故障（可重试），其余 4xx 归为请求错误（不可重试）
+            kind = FailureKind.SERVER if exc.status_code >= 500 else FailureKind.CLIENT
+            raise UpstreamFailureError(kind, status=exc.status_code) from exc
+
+    async def _create_stream(
+        self,
+        key: ApiKey,
+        messages: Sequence[ChatCompletionMessageParam],
+        temperature: float,
+    ) -> AsyncStream[ChatCompletionChunk]:
+        """用指定 Key 建立流（不含读取）。
+
+        参数：
+            key: 本次使用的 Key。
+            messages: 消息列表。
+            temperature: 采样温度。
+
+        返回：
+            SDK 的异步流对象；必须由调用方 close()。
+
+        规则：
+            异常映射与 _request 保持一致，避免两套分类逻辑。
+        """
+
+        client = self._client.with_options(api_key=key.secret)
+
+        try:
+            return await client.chat.completions.create(
+                model=self._settings.deepseek_model,
+                messages=list(messages),
+                temperature=temperature,
+                stream=True,
+                # 让上游在最后一个块里带上 usage；不传的话拿不到 token 数
+                stream_options={"include_usage": True},
+            )
+        except openai.AuthenticationError as exc:
+            raise UpstreamFailureError(FailureKind.AUTH, status=401) from exc
+        except openai.RateLimitError as exc:
+            raise UpstreamFailureError(
+                FailureKind.RATE_LIMIT,
+                status=429,
+                retry_after=_retry_after_seconds(exc),
+            ) from exc
+        except openai.APITimeoutError as exc:
+            raise UpstreamFailureError(FailureKind.TIMEOUT) from exc
+        except openai.APIConnectionError as exc:
+            raise UpstreamFailureError(FailureKind.CONNECTION) from exc
+        except openai.APIStatusError as exc:
+            kind = FailureKind.SERVER if exc.status_code >= 500 else FailureKind.CLIENT
+            raise UpstreamFailureError(kind, status=exc.status_code) from exc
+
+    async def _sleep_before_retry(
+        self,
+        attempt: int,
+        *,
+        retry_after: float | None,
+        budget_s: float,
+    ) -> None:
+        """按退避策略等待后再重试。
+
+        参数：
+            attempt: 第几次尝试（从 0 开始）。
+            retry_after: 上游建议的等待秒数；没有则为 None。
+            budget_s: 本次调用剩余的总预算（秒）；等待时间不能超过它。
+
+        返回：
+            无。
+
+        规则：
+            优先用上游给的 Retry-After；没有就用指数退避 + 抖动；
+            最后再与剩余预算取最小值，避免"睡过头"导致总超时形同虚设。
+        """
+
+        delay = min(_RETRY_BASE_S * (2**attempt), _RETRY_MAX_S)
+        delay += random.uniform(0, _RETRY_JITTER_S)
+
+        if retry_after is not None:
+            delay = min(retry_after, _RETRY_MAX_S)
+
+        # 预算见底时不再睡，让下一轮循环里的 deadline 判断直接结束
+        delay = max(min(delay, budget_s), 0.0)
+
+        logger.info("llm_retry", attempt=attempt + 1, delay_s=round(delay, 3))
+        await asyncio.sleep(delay)
+
+    def _to_result(self, completion: ChatCompletion, key: ApiKey, started: float) -> ChatResult:
+        """把 SDK 响应转成业务结果。
+
+        参数：
+            completion: 上游返回的 ChatCompletion。
+            key: 本次使用的 Key。
+            started: 发起时刻（time.perf_counter 的读数）。
+
+        返回：
+            ChatResult。
+
+        异常：
+            ServiceDegradedError: 上游返回空 choices 时抛出。
+        """
+
+        if not completion.choices:
+            raise ServiceDegradedError("模型返回为空")
+
+        content = completion.choices[0].message.content or ""
+        usage = _to_token_usage(completion.usage)
+        cost = estimate_cost(completion.model, usage)
+
+        return ChatResult(
+            content=content,
+            model=completion.model,
+            key_alias=key.alias,
+            usage=usage,
+            cost_cny=cost,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+        )
+
+
+def _to_token_usage(usage: CompletionUsage | None) -> TokenUsage:
+    """把 SDK 的 usage 转成项目内的 TokenUsage。
+
+    参数：
+        usage: SDK 返回的用量；可能为 None。
+
+    返回：
+        TokenUsage；缺失时全部按 0 处理。
+
+    规则：
+        DeepSeek 的缓存命中数不在标准字段里：先看 model_extra（SDK 允许额外字段时），
+        再退回 getattr（字段被提升为属性时）；两处都没有就按 0 计，
+        宁可少算成本也不要因为一个可选字段报错。
+    """
+
+    if usage is None:
+        return TokenUsage(prompt_tokens=0, completion_tokens=0)
+
+    extra = usage.model_extra or {}
+    cache_hit = extra.get("prompt_cache_hit_tokens", getattr(usage, "prompt_cache_hit_tokens", 0))
+
+    return TokenUsage(
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        cache_hit_tokens=cache_hit if isinstance(cache_hit, int) else 0,
+    )
+
+
+def _retry_after_seconds(exc: Exception) -> float | None:
+    """从异常响应里读 Retry-After。
+
+    参数：
+        exc: openai 的 APIStatusError 或连接异常。
+
+    返回：
+        秒数；没有该响应头时返回 None。
+
+    规则：
+        只接受数字形式；HTTP-date 形式不解析（DeepSeek 不发这种）。
+    """
+
+    response = getattr(exc, "response", None)
+    if response is None:
+        return None
+
+    raw = response.headers.get("retry-after")
+    if raw is None:
+        return None
+
+    try:
+        return float(raw)
+    except ValueError:
+        return None

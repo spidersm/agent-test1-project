@@ -63,7 +63,7 @@ class Settings(BaseSettings):
     # ---------------------------- DeepSeek ---------------------------
     # DeepSeek 只提供对话接口，向量与重排走本地模型（计划 2.3）。
     deepseek_base_url: str = "https://api.deepseek.com"
-    deepseek_model: str = "deepseek-chat"
+    deepseek_model: str = "deepseek-flash"
 
     # 五把 Key 各司其职，哪个环境必须有哪些由 _REQUIRED_KEYS 决定
     deepseek_api_key_dev: SecretStr | None = None

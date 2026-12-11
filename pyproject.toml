@@ -24,6 +24,8 @@ dependencies = [
     "opentelemetry-instrumentation-httpx>=0.67b1",
     "opentelemetry-instrumentation-redis>=0.67b1",
     "opentelemetry-instrumentation-sqlalchemy>=0.67b1",
+    "openai>=3.66.0",
+    "sse-starlette>=3.7.1",
 ]
 
 # 开发期依赖：不进生产镜像

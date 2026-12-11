@@ -21,6 +21,7 @@ from functools import partial
 from fastapi import FastAPI
 from pydantic import BaseModel
 
+from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
 from app.core.config import AppEnv, Settings, get_settings
 from app.core.errors import register_exception_handlers
@@ -29,6 +30,7 @@ from app.core.logging import configure_logging, get_logger
 from app.infra.mysql import check_mysql, create_mysql_engine
 from app.infra.qdrant import check_qdrant, create_qdrant
 from app.infra.redis import check_redis, create_redis
+from app.llm.client import DeepSeekClient
 from app.middleware.request_id import RequestIDMiddleware
 from app.observability.tracing import instrument_sqlalchemy, setup_tracing
 
@@ -57,7 +59,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         异步上下文管理器（yield 前为启动逻辑，yield 后为关闭逻辑）。
 
     作用：
-        - 启动：初始化日志、创建依赖客户端、注册就绪检查、给引擎挂 SQL 埋点；
+        - 启动：初始化日志、创建依赖客户端与模型客户端、注册就绪检查、给引擎挂 SQL 埋点；
         - 关闭：按创建的逆序释放客户端，避免连接泄漏，并 flush 追踪数据。
     启动时：把配置挂到 app.state（后续依赖注入从这里取），初始化全局日志管道，并打印一次运行环境。
     关闭时：留一条日志，方便确认优雅停机是否生效。
@@ -76,6 +78,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.mysql = create_mysql_engine(settings)
     app.state.redis = create_redis(settings)
     app.state.qdrant = create_qdrant(settings)
+    # 模型客户端同样惰性：内部只建连接池，第一次调用才连
+    app.state.llm_client = DeepSeekClient(settings)
 
     # SQL 埋点必须等引擎创建之后再挂
     tracer_provider = app.state.tracer_provider
@@ -102,6 +106,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
     # 逆序释放：后创建的先关，避免关闭过程中的调用依赖已关闭的资源
+    await app.state.llm_client.aclose()
     await app.state.qdrant.close()
     await app.state.redis.aclose()
     await app.state.mysql.dispose()
@@ -148,6 +153,8 @@ def create_app() -> FastAPI:
 
     # 探针路由
     application.include_router(health_router)
+    # 挂载对话路由
+    application.include_router(chat_router)
 
     # 追踪必须在应用开始接收请求前初始化：instrument_app 会给应用加中间件。
     # 放在最后注册，让它成为最外层中间件，span 才能覆盖整个请求。
