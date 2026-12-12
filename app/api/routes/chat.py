@@ -3,13 +3,14 @@
 
 职责：
     把 ChatRequest 变成一条 SSE 流：meta → delta* → usage → done；
+    取历史 → 按预算拼上下文 → SSE 输出 → 落库本轮问答；
     出错时发 error 帧；客户端断开时关闭上游流。
 
 边界：
-    不拼 prompt（1.4）、不做会话记忆（1.3）、不做限流（1.5）。
+    不拼 prompt（1.4）、不做限流（1.5）、不做多用户鉴权（项目 A）。
 
 依赖：
-    sse-starlette、app.llm.*、app.schemas.chat。
+    sse-starlette、app.llm.*、app.memory.*、app.schemas.chat。
 """
 
 from __future__ import annotations
@@ -24,13 +25,15 @@ from openai.types.chat import ChatCompletionMessageParam
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import get_llm_client
-from app.core.errors import AppError
+from app.core.errors import AppError, ConflictError
 from app.core.logging import get_logger
 from app.llm.client import DeepSeekClient
 from app.llm.keyring import KeyPurpose
 from app.llm.stream import sse_event
 from app.llm.usage import TokenUsage, estimate_cost
-from app.schemas.chat import ChatRequest
+from app.memory.context import build_context
+from app.memory.store import SessionStore
+from app.schemas.chat import ChatMessage, ChatRequest, ChatRole
 
 logger = get_logger(__name__)
 
@@ -46,6 +49,8 @@ async def event_stream(
     *,
     request_id: str,
     model: str,
+    store: SessionStore | None = None,
+    max_context_tokens: int = 6000,
     is_disconnected: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncIterator[dict[str, str]]:
     """生成一条完整的 SSE 事件序列。
@@ -55,15 +60,21 @@ async def event_stream(
         payload: 已校验的请求体。
         request_id: 本次请求 ID，写进 meta 与 error 帧。
         model: 模型名，用于成本计算。
+        store: 会话存储；None 表示不落库（仅供单测直接调用生成器）。
+        max_context_tokens: 上下文 token 预算。
         is_disconnected: 可选的断连检查函数；测试里传 None。
 
     返回：
         异步迭代器，逐条产出 sse-starlette 需要的事件字典。
 
     规则：
-        1. 先发 meta，让客户端立刻知道连接建立；
-        2. 循环里检查断连，发现客户端走了就停止生成；
-        3. 任何错误都发 error 帧，不再改 HTTP 状态码；
+        1. 先发 meta，让客户端立刻知道连接建立；(1.2)
+        2. 循环里检查断连，发现客户端走了就停止生成；(1.2)
+        3. 任何错误都发 error 帧，不再改 HTTP 状态码；(1.2)
+
+        1. 先取历史并落库本轮问题，再开始流式；
+        2. 正常结束后落库 assistant 回答；
+        3. 断连时只保留问题，不落库半截回答；
         4. finally 里关闭上游流，避免继续计费。
     """
 
@@ -72,12 +83,28 @@ async def event_stream(
     chars = 0
     usage: TokenUsage | None = None
     finish_reason: str | None = None
+    text_parts: list[str] = []
+    aborted = False
+
+    question = payload.messages[-1]
+    session_id = payload.session_id
+
+    if store is None or session_id is None:
+        # 无状态模式（或单测直接调用）：只带当前问题，不读写历史
+        context = [{"role": question.role.value, "content": question.content}]
+    else:
+        # 历史 + 本轮问题；最后一条一定是 user
+        history = await store.load_messages(session_id)
+        context = build_context(
+            history,
+            new_user_message=question.content,
+            max_tokens=max_context_tokens,
+        )
+        # 先把问题落库：即使随后客户端断开，上文的"提问"也要留下
+        await store.append_messages(session_id, [question])
 
     # 把 Pydantic 消息模型转成 OpenAI SDK 要求的纯 dict 列表
-    messages = cast(
-        "list[ChatCompletionMessageParam]",  # cast 只影响类型检查，运行时原样返回
-        [{"role": message.role.value, "content": message.content} for message in payload.messages],
-    )
+    messages = cast("list[ChatCompletionMessageParam]", context)
 
     # 第一帧：立即告诉客户端连接已建立，带上请求 ID 和协议版本
     yield sse_event("meta", {"request_id": request_id, "protocol": "v1"})
@@ -95,11 +122,14 @@ async def event_stream(
             # 双保险之一：有数据但客户端已经走了，就别再往下生成
             if is_disconnected is not None and await is_disconnected():
                 logger.info("chat_client_disconnected", request_id=request_id, chars=chars)
+                # 记录断连状态
+                aborted = True
                 break
 
             # 有增量文本就累加长度并推给客户端
             if chunk.delta:
                 chars += len(chunk.delta)
+                text_parts.append(chunk.delta)
                 yield sse_event("delta", {"text": chunk.delta})
 
             if chunk.finish_reason is not None:
@@ -131,6 +161,13 @@ async def event_stream(
     finally:
         # 无论怎么结束都要关闭上游流；close 会触发 HTTP 连接中断
         await stream.aclose()
+
+    # 只有完整回答才落库；半截回答会把上下文搞乱
+    if not aborted and text_parts and store is not None and session_id is not None:
+        await store.append_messages(
+            session_id,
+            [ChatMessage(role=ChatRole.ASSISTANT, content="".join(text_parts))],
+        )
 
     if usage is not None:
         # Decimal 不能直接 JSON 序列化，转成字符串保留精度
@@ -184,11 +221,25 @@ async def chat_stream(payload: ChatRequest, request: Request) -> EventSourceResp
     settings = request.app.state.settings
     request_id = getattr(request.state, "request_id", "-")
 
+    # 没有 Redis（例如单测直接装配 app）时退化为无状态：不落库、不做幂等
+    redis = getattr(request.app.state, "redis", None)
+    store: SessionStore | None = None
+    if redis is not None:
+        store = SessionStore(
+            redis,
+            ttl_s=settings.chat_session_ttl_s,
+            max_messages=settings.chat_history_messages,
+        )
+        if not await store.acquire_request(request_id):
+            raise ConflictError("请求重复提交，请勿重复发送")
+
     generator = event_stream(
         client,
         payload,
         request_id=request_id,
         model=settings.deepseek_model,
+        store=store,
+        max_context_tokens=settings.chat_context_tokens,
         is_disconnected=request.is_disconnected,
     )
 

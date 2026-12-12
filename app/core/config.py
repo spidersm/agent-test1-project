@@ -97,6 +97,14 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_api_key: SecretStr | None = None
 
+    # ---------------------------- 对话上下文 --------------------------
+    # 一次请求最多带多少 token 的历史（含 system 与最新问题）
+    chat_context_tokens: int = Field(default=6000, ge=500, le=60000)
+    # 单个会话最多保留多少条消息（防止 List 无限增长）
+    chat_history_messages: int = Field(default=40, ge=2, le=200)
+    # 会话 TTL（秒），默认 24 小时；到期后上下文自然丢失
+    chat_session_ttl_s: int = Field(default=86400, ge=60, le=2592000)
+
     # ----------------------------- 可观测 ----------------------------
     # 总开关：没有 Langfuse 账号时设为 false，应用照常运行，只是不产生 trace
     otel_enabled: bool = True

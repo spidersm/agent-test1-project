@@ -42,9 +42,11 @@ class ChatRequest(BaseModel):
     """流式对话的请求体。
 
     Attributes:
-        messages: 消息列表，1–50 条；至少一条。
+        session_id: 会话标识，8–64 位，可选；不传则本次请求不读写历史（无状态模式）。
+        messages: 消息列表，1–50 条；最后一条视为本轮的新问题。
         temperature: 采样温度，0–2；默认 0.2。
     """
 
+    session_id: str | None = Field(default=None, min_length=8, max_length=64)
     messages: list[ChatMessage] = Field(min_length=1, max_length=50)
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
