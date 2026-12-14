@@ -2,12 +2,12 @@
 """流式对话路由。
 
 职责：
+    取历史 → 按预算拼 system prompt 与上下文 → SSE 输出 → 落库本轮问答；
     把 ChatRequest 变成一条 SSE 流：meta → delta* → usage → done；
-    取历史 → 按预算拼上下文 → SSE 输出 → 落库本轮问答；
     出错时发 error 帧；客户端断开时关闭上游流。
 
 边界：
-    不拼 prompt（1.4）、不做限流（1.5）、不做多用户鉴权（项目 A）。
+    不做 RAG 检索（2.x）、不做限流（1.5）、不做多用户鉴权（项目 A）。
 
 依赖：
     sse-starlette、app.llm.*、app.memory.*、app.schemas.chat。
@@ -29,6 +29,7 @@ from app.core.errors import AppError, ConflictError
 from app.core.logging import get_logger
 from app.llm.client import DeepSeekClient
 from app.llm.keyring import KeyPurpose
+from app.llm.prompts import PROMPT_VERSION, build_system_prompt
 from app.llm.stream import sse_event
 from app.llm.usage import TokenUsage, estimate_cost
 from app.memory.context import build_context
@@ -91,14 +92,18 @@ async def event_stream(
 
     if store is None or session_id is None:
         # 无状态模式（或单测直接调用）：只带当前问题，不读写历史
-        context = [{"role": question.role.value, "content": question.content}]
+        context = [
+            {"role": "system", "content": build_system_prompt()},
+            {"role": "user", "content": question.content},
+        ]
     else:
-        # 历史 + 本轮问题；最后一条一定是 user
+        # 历史 + 本轮问题；system 由 build_context 放在最前面
         history = await store.load_messages(session_id)
         context = build_context(
             history,
             new_user_message=question.content,
             max_tokens=max_context_tokens,
+            system_prompt=build_system_prompt(),
         )
         # 先把问题落库：即使随后客户端断开，上文的"提问"也要留下
         await store.append_messages(session_id, [question])
@@ -107,7 +112,15 @@ async def event_stream(
     messages = cast("list[ChatCompletionMessageParam]", context)
 
     # 第一帧：立即告诉客户端连接已建立，带上请求 ID 和协议版本
-    yield sse_event("meta", {"request_id": request_id, "protocol": "v1"})
+    yield sse_event(
+        "meta",
+        {
+            "request_id": request_id,
+            "protocol": "v1",
+            # meta 带上 prompt 版本
+            "prompt_version": PROMPT_VERSION,
+        },
+    )
 
     # 发起上游流式请求，指定用途（ONLINE 决定用哪把 key/哪种计费）和温度
     stream = client.stream_chat(

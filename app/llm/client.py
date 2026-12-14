@@ -6,7 +6,7 @@
     2) 只对可重试错误做退避重试；
     3) 从 usage 提取 token 与缓存命中，算出成本；
     4) 401 时自动切到备用 Key；
-    5) 提供非流式 chat() 与流式 stream_chat()。
+    5) 提供非流式 chat() 与流式 stream_chat()；chat 支持 JSON 模式。
 
 边界：
     不做 prompt 拼装（1.4）；不做熔断（1.5）；不做 SSE 编码（app.llm.stream）。
@@ -24,6 +24,7 @@ from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
+from typing import Any, cast
 
 import httpx2
 import openai
@@ -181,6 +182,7 @@ class DeepSeekClient:
         *,
         purpose: KeyPurpose = KeyPurpose.ONLINE,
         temperature: float = 0.2,
+        response_format: dict[str, str] | None = None,
     ) -> ChatResult:
         """发一次非流式对话请求。
 
@@ -188,6 +190,7 @@ class DeepSeekClient:
             messages: OpenAI 格式的消息列表，至少包含一条 user 消息。
             purpose: 使用哪一类 Key；缺省用在线 Key。
             temperature: 采样温度，0–2；排障类场景用低温度。
+            response_format: 可选，例如 {"type": "json_object"} 开启 JSON 模式。
 
         返回：
             ChatResult，包含内容、用量、成本、耗时与 Key 别名。
@@ -218,7 +221,7 @@ class DeepSeekClient:
 
             try:
                 completion = await asyncio.wait_for(
-                    self._request(key, messages, temperature),
+                    self._request(key, messages, temperature, response_format),
                     timeout=remaining,
                 )
             except TimeoutError as exc:
@@ -397,6 +400,7 @@ class DeepSeekClient:
         key: ApiKey,
         messages: Sequence[ChatCompletionMessageParam],
         temperature: float,
+        response_format: dict[str, str] | None = None,
     ) -> ChatCompletion:
         """用指定 Key 发一次请求（不含重试）。
 
@@ -404,6 +408,7 @@ class DeepSeekClient:
             key: 本次使用的 Key。
             messages: 消息列表。
             temperature: 采样温度。
+            response_format: 可选的响应格式，例如 {"type": "json_object"}。
 
         返回：
             OpenAI 兼容的 ChatCompletion 对象。
@@ -411,15 +416,23 @@ class DeepSeekClient:
         副作用：
             发起一次 HTTP 请求；SDK 的异常统一包装成 UpstreamFailureError，由 chat() 按类别处理。
         """
-
         # with_options：复用连接池，只替换鉴权头
         client = self._client.with_options(api_key=key.secret)
 
         try:
+            if response_format is None:
+                return await client.chat.completions.create(
+                    model=self._settings.deepseek_model,
+                    messages=list(messages),
+                    temperature=temperature,
+                )
+
+            # JSON 模式：让上游保证输出是合法 JSON 对象，字段仍由 Pydantic 校验
             return await client.chat.completions.create(
                 model=self._settings.deepseek_model,
                 messages=list(messages),
                 temperature=temperature,
+                response_format=cast("Any", response_format),
             )
         except openai.AuthenticationError as exc:
             raise UpstreamFailureError(FailureKind.AUTH, status=401) from exc

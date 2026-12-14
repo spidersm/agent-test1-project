@@ -106,6 +106,7 @@ class _ScriptedRequest:
         key: ApiKey,
         messages: object,
         temperature: float,
+        response_format: dict[str, str] | None = None,
     ) -> ChatCompletion:
         """模拟一次请求。
 
