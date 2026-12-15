@@ -105,6 +105,21 @@ class Settings(BaseSettings):
     # 会话 TTL（秒），默认 24 小时；到期后上下文自然丢失
     chat_session_ttl_s: int = Field(default=86400, ge=60, le=2592000)
 
+    # 新增熔断租约与停机配置
+    # ------------------------------ 韧性 ------------------------------
+    # 熔断：窗口内失败达到阈值即打开，打开期间全部快速失败
+    breaker_failure_threshold: int = Field(default=10, ge=1, le=1000)  # 失败阈值
+    breaker_window_s: int = Field(default=20, ge=1, le=300)  # 窗口，统计最近 20 秒
+    breaker_open_s: int = Field(default=30, ge=1, le=600)  # 打开时长，30 秒内全部快速失败
+    breaker_half_open_probes: int = Field(default=3, ge=1, le=10)  # 连续成功 3 次才闭合
+    # SSE 并发租约：单用户与全局同时在线流的上限
+    stream_lease_per_user: int = Field(default=3, ge=1, le=100)
+    stream_lease_global: int = Field(default=200, ge=1, le=10000)
+    # 租约 TTL：进程崩溃后靠它自动释放
+    stream_lease_ttl_s: int = Field(default=90, ge=10, le=600)
+    # 优雅停机最多等多久
+    drain_timeout_s: int = Field(default=30, ge=1, le=300)
+
     # ----------------------------- 可观测 ----------------------------
     # 总开关：没有 Langfuse 账号时设为 false，应用照常运行，只是不产生 trace
     otel_enabled: bool = True

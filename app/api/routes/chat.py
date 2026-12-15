@@ -2,15 +2,15 @@
 """流式对话路由。
 
 职责：
-    取历史 → 按预算拼 system prompt 与上下文 → SSE 输出 → 落库本轮问答；
+    停机/熔断/租约检查 → 取历史 → 按预算拼 system prompt 与上下文 → SSE 输出 → 落库本轮问答；
     把 ChatRequest 变成一条 SSE 流：meta → delta* → usage → done；
     出错时发 error 帧；客户端断开时关闭上游流。
 
 边界：
-    不做 RAG 检索（2.x）、不做限流（1.5）、不做多用户鉴权（项目 A）。
+    不做 RAG 检索（2.x）、不做多用户鉴权（项目 A）。
 
 依赖：
-    sse-starlette、app.llm.*、app.memory.*、app.schemas.chat。
+    sse-starlette、app.llm.*、app.memory.*、app.resilience.*、app.schemas.chat。
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from openai.types.chat import ChatCompletionMessageParam
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import get_llm_client
-from app.core.errors import AppError, ConflictError
+from app.core.errors import AppError, ConflictError, ServiceDegradedError, TooManyStreamsError
 from app.core.logging import get_logger
 from app.llm.client import DeepSeekClient
 from app.llm.keyring import KeyPurpose
@@ -34,6 +34,9 @@ from app.llm.stream import sse_event
 from app.llm.usage import TokenUsage, estimate_cost
 from app.memory.context import build_context
 from app.memory.store import SessionStore
+from app.resilience.breaker import CircuitBreaker
+from app.resilience.drain import DrainController
+from app.resilience.lease import StreamLeaseManager
 from app.schemas.chat import ChatMessage, ChatRequest, ChatRole
 
 logger = get_logger(__name__)
@@ -53,6 +56,10 @@ async def event_stream(
     store: SessionStore | None = None,
     max_context_tokens: int = 6000,
     is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    breaker: CircuitBreaker | None = None,
+    leases: StreamLeaseManager | None = None,
+    drain: DrainController | None = None,
+    user_id: str = "anonymous",
 ) -> AsyncIterator[dict[str, str]]:
     """生成一条完整的 SSE 事件序列。
 
@@ -64,6 +71,10 @@ async def event_stream(
         store: 会话存储；None 表示不落库（仅供单测直接调用生成器）。
         max_context_tokens: 上下文 token 预算。
         is_disconnected: 可选的断连检查函数；测试里传 None。
+        breaker: 熔断器；None 表示未启用（单测直接装配 app）。
+        leases: 并发租约；None 表示未启用。
+        drain: 停机控制器；None 表示未启用。
+        user_id: 租约归属的用户标识。
 
     返回：
         异步迭代器，逐条产出 sse-starlette 需要的事件字典。
@@ -77,6 +88,9 @@ async def event_stream(
         2. 正常结束后落库 assistant 回答；
         3. 断连时只保留问题，不落库半截回答；
         4. finally 里关闭上游流，避免继续计费。
+        5. 结束时（正常/异常/取消）都要释放租约并注销在途计数；
+        6. 上游成功 record_success，失败 record_failure；
+        7. 长流按 renew_interval 续租，避免 TTL 到期被误回收。
     """
 
     # 记录开始时刻，用 perf_counter 测高精度耗时（不受系统时钟调整影响）
@@ -86,6 +100,8 @@ async def event_stream(
     finish_reason: str | None = None
     text_parts: list[str] = []
     aborted = False
+    # 记录上次续租时间
+    last_renew = time.monotonic()
 
     question = payload.messages[-1]
     session_id = payload.session_id
@@ -132,6 +148,11 @@ async def event_stream(
     try:
         # 逐块消费上游流
         async for chunk in stream:
+            # 长流续租：按 TTL 的三分之一刷新，避免被误判为超限或过期
+            if leases is not None and time.monotonic() - last_renew >= leases.renew_interval_s:
+                await leases.renew(user_id)
+                last_renew = time.monotonic()
+
             # 双保险之一：有数据但客户端已经走了，就别再往下生成
             if is_disconnected is not None and await is_disconnected():
                 logger.info("chat_client_disconnected", request_id=request_id, chars=chars)
@@ -153,13 +174,20 @@ async def event_stream(
 
     except asyncio.CancelledError:
         # 双保险之二：服务器取消生成器（客户端断开/超时），必须记日志并向上抛
+        if breaker is not None:
+            await breaker.record_failure()
         logger.info("chat_stream_cancelled", request_id=request_id, chars=chars)
         raise
     except AppError as exc:
+        # 先记录熔断，再发错误帧；4xx 是请求问题，不算上游故障
+        if breaker is not None and exc.http_status >= 500:
+            await breaker.record_failure()
         # 业务层已知错误：转成标准 error 帧发给客户端，HTTP 状态码保持 200
         yield sse_event("error", exc.to_payload(request_id))
         return
     except Exception:
+        if breaker is not None:
+            await breaker.record_failure()
         logger.exception("chat_stream_failed", request_id=request_id)
         yield sse_event(
             "error",
@@ -174,6 +202,15 @@ async def event_stream(
     finally:
         # 无论怎么结束都要关闭上游流；close 会触发 HTTP 连接中断
         await stream.aclose()
+        # 结束时释放租约与计数
+        if leases is not None:
+            await leases.release(user_id)
+        if drain is not None:
+            await drain.leave()
+
+    # 成功时重置熔断
+    if breaker is not None:
+        await breaker.record_success()
 
     # 只有完整回答才落库；半截回答会把上下文搞乱
     if not aborted and text_parts and store is not None and session_id is not None:
@@ -225,6 +262,11 @@ async def chat_stream(payload: ChatRequest, request: Request) -> EventSourceResp
     返回：
         EventSourceResponse；内容类型为 text/event-stream。
 
+    异常：
+        ConflictError: 同一个 request_id 重复提交时返回 409。
+        TooManyStreamsError: 单用户或全局并发流超限时返回 429。
+        ServiceDegradedError: 正在停机或熔断打开时返回 503。
+
     规则：
         - ping=15 让 sse-starlette 每 15 秒发一次注释心跳；
         - X-Accel-Buffering: no 让 Nginx 不缓冲。
@@ -233,35 +275,68 @@ async def chat_stream(payload: ChatRequest, request: Request) -> EventSourceResp
     client = get_llm_client(request)
     settings = request.app.state.settings
     request_id = getattr(request.state, "request_id", "-")
+    # 接口增加停机熔断与租约检查
+    user_id = getattr(request.state, "user_id", None) or "anonymous"
 
-    # 没有 Redis（例如单测直接装配 app）时退化为无状态：不落库、不做幂等
-    redis = getattr(request.app.state, "redis", None)
-    store: SessionStore | None = None
-    if redis is not None:
-        store = SessionStore(
-            redis,
-            ttl_s=settings.chat_session_ttl_s,
-            max_messages=settings.chat_history_messages,
+    # 单测直接装配 app 时这些对象可能不存在，按"未启用"处理
+    drain: DrainController | None = getattr(request.app.state, "drain", None)
+    breaker: CircuitBreaker | None = getattr(request.app.state, "breaker", None)
+    leases: StreamLeaseManager | None = getattr(request.app.state, "leases", None)
+
+    if drain is not None and not await drain.enter():
+        raise ServiceDegradedError("服务正在关闭，请稍后再试")
+
+    lease_held = False
+
+    try:
+        if breaker is not None and not await breaker.allow():
+            raise ServiceDegradedError("模型服务暂时不可用，请稍后重试")
+
+        if leases is not None:
+            if not await leases.acquire(user_id):
+                raise TooManyStreamsError()
+            lease_held = True
+
+        # 没有 Redis（例如单测直接装配 app）时退化为无状态：不落库、不做幂等
+        redis = getattr(request.app.state, "redis", None)
+        store: SessionStore | None = None
+        if redis is not None:
+            store = SessionStore(
+                redis,
+                ttl_s=settings.chat_session_ttl_s,
+                max_messages=settings.chat_history_messages,
+            )
+            if not await store.acquire_request(request_id):
+                raise ConflictError("请求重复提交，请勿重复发送")
+
+        generator = event_stream(
+            client,
+            payload,
+            request_id=request_id,
+            model=settings.deepseek_model,
+            store=store,
+            max_context_tokens=settings.chat_context_tokens,
+            is_disconnected=request.is_disconnected,
+            breaker=breaker,
+            leases=leases,
+            drain=drain,
+            user_id=user_id,
         )
-        if not await store.acquire_request(request_id):
-            raise ConflictError("请求重复提交，请勿重复发送")
 
-    generator = event_stream(
-        client,
-        payload,
-        request_id=request_id,
-        model=settings.deepseek_model,
-        store=store,
-        max_context_tokens=settings.chat_context_tokens,
-        is_disconnected=request.is_disconnected,
-    )
+        return EventSourceResponse(
+            generator,
+            ping=_HEARTBEAT_S,
+            headers={
+                "Cache-Control": "no-cache",
+                # 双保险：即使 Nginx 没配 proxy_buffering off，也不缓冲
+                "X-Accel-Buffering": "no",
+            },
+        )
 
-    return EventSourceResponse(
-        generator,
-        ping=_HEARTBEAT_S,
-        headers={
-            "Cache-Control": "no-cache",
-            # 双保险：即使 Nginx 没配 proxy_buffering off，也不缓冲
-            "X-Accel-Buffering": "no",
-        },
-    )
+    except Exception:
+        # 没能把响应交出去：租约与在途计数必须立刻还回去
+        if lease_held and leases is not None:
+            await leases.release(user_id)
+        if drain is not None:
+            await drain.leave()
+        raise

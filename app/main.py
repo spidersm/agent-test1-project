@@ -1,11 +1,12 @@
 """FastAPI 应用入口。
 
 职责：
-    读取配置、装配中间件与异常处理器、创建依赖客户端、注册就绪检查、挂载路由、初始化追踪、管理生命周期。
+    读取配置、装配中间件与异常处理器、创建依赖客户端、
+    注册就绪检查、挂载路由、初始化追踪、管理生命周期（含优雅停机）。
 边界：
     不写业务逻辑；不建立数据库连接（客户端是惰性的）；业务逻辑放在 api/routes 与后续的 service 层。
 依赖：
-    app.core.*、app.infra.*、app.observability.*、app.middleware.*、app.api.routes.*
+    app.core.*、app.infra.*、app.observability.*、app.middleware.*、app.resilience.*
 """
 
 # 让 Python 3.7～3.10 下的类型注解全部变成惰性字符串，从而避免：
@@ -33,6 +34,9 @@ from app.infra.redis import check_redis, create_redis
 from app.llm.client import DeepSeekClient
 from app.middleware.request_id import RequestIDMiddleware
 from app.observability.tracing import instrument_sqlalchemy, setup_tracing
+from app.resilience.breaker import CircuitBreaker
+from app.resilience.drain import DrainController
+from app.resilience.lease import StreamLeaseManager
 
 logger = get_logger(__name__)
 
@@ -59,8 +63,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         异步上下文管理器（yield 前为启动逻辑，yield 后为关闭逻辑）。
 
     作用：
-        - 启动：初始化日志、创建依赖客户端与模型客户端、注册就绪检查、给引擎挂 SQL 埋点；
-        - 关闭：按创建的逆序释放客户端，避免连接泄漏，并 flush 追踪数据。
+        - 启动：初始化日志、创建依赖客户端与模型客户端、注册就绪检查、给引擎挂 SQL 埋点、
+                创建韧性组件；
+        - 关闭：先 drain 等在途流结束，再按创建的逆序释放客户端，避免连接泄漏，并 flush 追踪数据。
     启动时：把配置挂到 app.state（后续依赖注入从这里取），初始化全局日志管道，并打印一次运行环境。
     关闭时：留一条日志，方便确认优雅停机是否生效。
 
@@ -80,6 +85,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.qdrant = create_qdrant(settings)
     # 模型客户端同样惰性：内部只建连接池，第一次调用才连
     app.state.llm_client = DeepSeekClient(settings)
+
+    # 韧性组件：熔断器、并发租约、停机控制器
+    app.state.breaker = CircuitBreaker(
+        failure_threshold=settings.breaker_failure_threshold,
+        window_s=settings.breaker_window_s,
+        open_s=settings.breaker_open_s,
+        half_open_probes=settings.breaker_half_open_probes,
+    )
+    app.state.leases = StreamLeaseManager(
+        app.state.redis,
+        per_user=settings.stream_lease_per_user,
+        global_limit=settings.stream_lease_global,
+        ttl_s=settings.stream_lease_ttl_s,
+    )
+    app.state.drain = DrainController(timeout_s=settings.drain_timeout_s)
 
     # SQL 埋点必须等引擎创建之后再挂
     tracer_provider = app.state.tracer_provider
@@ -104,6 +124,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # 然后FastAPI 开始接受 HTTP 请求，直到收到终止信号，FastAPI 开始优雅关闭
     # 然后执行下面 [唯一目的：分割启动和关闭]
     yield
+
+    # 优雅停机第一步：停止接收新流，等在途流结束（最多 drain_timeout_s）
+    drained = await app.state.drain.drain()
+    logger.info("drain_finished", drained=drained, active=app.state.drain.active)
 
     # 逆序释放：后创建的先关，避免关闭过程中的调用依赖已关闭的资源
     await app.state.llm_client.aclose()

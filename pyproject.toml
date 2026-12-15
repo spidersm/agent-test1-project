@@ -26,6 +26,7 @@ dependencies = [
     "opentelemetry-instrumentation-sqlalchemy>=0.67b1",
     "openai>=3.66.0",
     "sse-starlette>=3.7.1",
+    "fakeredis[lua]>=2.41.0",
 ]
 
 # 开发期依赖：不进生产镜像
