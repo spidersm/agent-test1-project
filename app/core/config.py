@@ -38,6 +38,10 @@ _REQUIRED_KEYS: dict[AppEnv, tuple[str, ...]] = {
     AppEnv.TEST: (),
 }
 
+# JWT密钥最小长度
+# HS256 的密钥来自随机字节而不是人类口令；32 字符是下限，不是“建议值”。
+_JWT_SECRET_MIN_CHARS = 32
+
 
 class Settings(BaseSettings):
     """全部配置项。
@@ -105,11 +109,36 @@ class Settings(BaseSettings):
     # 会话 TTL（秒），默认 24 小时；到期后上下文自然丢失
     chat_session_ttl_s: int = Field(default=86400, ge=60, le=2592000)
 
+    # ------------------------------ 鉴权 ------------------------------
+    # HS256 共享密钥；本步只有 agent-lab 一个签发方和校验方
+    jwt_secret: SecretStr = SecretStr("")
+    # 只允许 HS256，避免算法降级（例如把 alg 改成 none）
+    jwt_algorithm: Literal["HS256"] = "HS256"
+    jwt_access_ttl_minutes: int = Field(default=60, ge=1, le=1440)
+    jwt_issuer: str = Field(default="agent-lab", min_length=1, max_length=128)
+    jwt_audience: str = Field(default="agent-lab-api", min_length=1, max_length=128)
+    # 本步只有一个演示账号；用户名会进入 Redis 键与 usage 行，限制字符集避免键歧义
+    auth_demo_username: str = Field(
+        default="demo",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+    )
+    # 只保存 PBKDF2 散列，不保存、不记录明文密码
+    auth_demo_password_hash: SecretStr = SecretStr("")
+
+    # ------------------------------ 限流 ------------------------------
+    # 每个用户在一个滑动窗口内最多发起的聊天请求数
+    rate_limit_requests: int = Field(default=20, ge=1, le=10000)
+    rate_limit_window_s: int = Field(default=60, ge=1, le=3600)
+
     # 新增熔断租约与停机配置
     # ------------------------------ 韧性 ------------------------------
-    # 熔断：窗口内失败达到阈值即打开，打开期间全部快速失败
-    breaker_failure_threshold: int = Field(default=10, ge=1, le=1000)  # 失败阈值
+    # 熔断：只统计已完成的上游结果，样本足够且失败率严格超过阈值才打开
+    # breaker_failure_threshold: int = Field(default=10, ge=1, le=1000)  # 失败阈值
     breaker_window_s: int = Field(default=20, ge=1, le=300)  # 窗口，统计最近 20 秒
+    breaker_min_requests: int = Field(default=20, ge=1, le=10000)  # 窗口内请求数低于此数字不触发
+    breaker_failure_rate: float = Field(default=0.5, gt=0.0, le=1.0)  # 触发失败率
     breaker_open_s: int = Field(default=30, ge=1, le=600)  # 打开时长，30 秒内全部快速失败
     breaker_half_open_probes: int = Field(default=3, ge=1, le=10)  # 连续成功 3 次才闭合
     # SSE 并发租约：单用户与全局同时在线流的上限
@@ -167,6 +196,12 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"当前环境 APP_ENV={self.app_env.value} 缺少必需的配置项：{', '.join(missing)}"
             )
+
+        # 6) 鉴权配置不允许为空，也不允许用人类口令充当 HS256 密钥
+        if len(self.jwt_secret.get_secret_value()) < _JWT_SECRET_MIN_CHARS:
+            raise ValueError(f"JWT_SECRET 至少需要 {_JWT_SECRET_MIN_CHARS} 个字符")
+        if _is_blank(self.auth_demo_password_hash):
+            raise ValueError("必须设置 AUTH_DEMO_PASSWORD_HASH")
 
         return self
 

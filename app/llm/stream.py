@@ -27,13 +27,19 @@ class StreamChunk:
 
     Attributes:
         delta: 本次新增的文本；可能为空串（例如只带 finish_reason 的块）。
+        reasoning: 本次新增的思考文本（DeepSeek 的 reasoning_content）；可能为空串。
         finish_reason: 结束原因，通常是 "stop" / "length"；中间块为 None。
         usage: 用量；只有最后一个块可能有值。
+        model: 上游返回的模型名；用于 generation span 与计费。
+        key_alias: 本次使用的 Key 别名（online / standby 等）；用于成本归因。
     """
 
     delta: str = ""
+    reasoning: str = ""
     finish_reason: str | None = None
     usage: TokenUsage | None = None
+    model: str | None = None
+    key_alias: str | None = None
 
 
 def sse_event(event: str, data: Mapping[str, Any]) -> dict[str, str]:

@@ -3,9 +3,11 @@
 
 覆盖四件事：
 1. 正常事件序列：meta → delta* → usage → done；
-2. 上游失败时收到 error 帧（HTTP 状态码仍是 200）；
-3. 空消息列表被校验拦下，返回统一 400；
-4. 生成器被关闭时，上游流也被关闭（断连清理）。
+2. done 的 ttft/content_chars/reasoning_chars/legacy chars；
+3. 上游失败时收到 error 帧（HTTP 状态码仍是 200）；
+4. 空消息列表返回统一 400；
+5. 未带 Bearer 返回 401；
+6. 生成器被关闭/取消时，上游流也被关闭（断连清理）。
 """
 
 from __future__ import annotations
@@ -20,10 +22,14 @@ import pytest
 
 from app.api.routes.chat import event_stream
 from app.core.errors import UpstreamTimeoutError
+from app.core.security import create_access_token
 from app.llm.stream import StreamChunk
 from app.llm.usage import TokenUsage
 from app.main import create_app
 from app.schemas.chat import ChatRequest
+
+_TEST_USERNAME = "demo"
+_TEST_PASSWORD = "test-password"
 
 
 class FakeClient:
@@ -118,6 +124,7 @@ async def test_stream_happy_path() -> None:
     """正常流应该按 meta → delta* → usage → done 的顺序发事件。"""
 
     app = create_app()
+    settings = app.state.settings
     app.state.llm_client = FakeClient(
         [
             StreamChunk(delta="你"),
@@ -126,6 +133,7 @@ async def test_stream_happy_path() -> None:
         ]
     )
 
+    access_token = create_access_token(settings, subject=_TEST_USERNAME)
     transport = httpx.ASGITransport(app=app)
     # async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
     #     async with client.stream("POST", "/v1/chat/stream", json=_payload()) as response:
@@ -133,7 +141,12 @@ async def test_stream_happy_path() -> None:
     #         events = await _collect_events(response)
     async with (
         httpx.AsyncClient(transport=transport, base_url="http://test") as client,
-        client.stream("POST", "/v1/chat/stream", json=_payload()) as response,
+        client.stream(
+            "POST",
+            "/v1/chat/stream",
+            json=_payload(),
+            headers={"Authorization": f"Bearer {access_token.token}"},
+        ) as response,
     ):
         assert response.status_code == 200
         events = await _collect_events(response)
@@ -150,15 +163,22 @@ async def test_stream_error_event() -> None:
     """建流失败时，HTTP 仍是 200，但会收到 error 帧。"""
 
     app = create_app()
+    settings = app.state.settings
     app.state.llm_client = FakeClient(error=UpstreamTimeoutError("upstream timeout"))
 
+    access_token = create_access_token(settings, subject=_TEST_USERNAME)
     transport = httpx.ASGITransport(app=app)
     # async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
     #     async with client.stream("POST", "/v1/chat/stream", json=_payload()) as response:
     #         events = await _collect_events(response)
     async with (
         httpx.AsyncClient(transport=transport, base_url="http://test") as client,
-        client.stream("POST", "/v1/chat/stream", json=_payload()) as response,
+        client.stream(
+            "POST",
+            "/v1/chat/stream",
+            json=_payload(),
+            headers={"Authorization": f"Bearer {access_token.token}"},
+        ) as response,
     ):
         events = await _collect_events(response)
 
@@ -172,11 +192,17 @@ async def test_stream_validation_error() -> None:
     """空消息列表应该被统一错误处理器拦下，返回 400。"""
 
     app = create_app()
+    settings = app.state.settings
     app.state.llm_client = FakeClient()
 
+    access_token = create_access_token(settings, subject=_TEST_USERNAME)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.post("/v1/chat/stream", json={"messages": []})
+        response = await client.post(
+            "/v1/chat/stream",
+            json={"messages": []},
+            headers={"Authorization": f"Bearer {access_token.token}"},
+        )
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "INVALID_ARGUMENT"

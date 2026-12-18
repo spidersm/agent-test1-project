@@ -2,11 +2,12 @@
 """会话记忆的测试。
 
 覆盖五类：
-1. 存储：追加、读取、裁剪、TTL；
-2. 幂等：同一 request_id 只能占位一次；
-3. 会话列表：按活跃时间倒序、过滤僵尸条目；
+1. 存储、裁剪、TTL；
+2. 用户级会话隔离（读、写、索引、幂等）；
+3. 幂等占位与会话列表：按活跃时间倒序、过滤僵尸条目；
 4. 上下文：system 与新问题必留、超预算丢最旧；
-5. 端到端：第二轮请求能看到第一轮问答，重复提交返回 409。
+5. 端到端：第二轮请求能看到第一轮问答，重复提交返回 409，
+   两个 JWT 用户使用同一 session_id 互不可见。
 """
 
 from __future__ import annotations
@@ -16,12 +17,16 @@ from typing import Any
 import fakeredis.aioredis
 import httpx
 
+from app.core.security import create_access_token
 from app.llm.stream import StreamChunk
 from app.llm.usage import TokenUsage
 from app.main import create_app
 from app.memory.context import build_context, estimate_tokens
 from app.memory.store import SessionStore
 from app.schemas.chat import ChatMessage, ChatRole
+
+_TEST_USERNAME = "demo"
+_TEST_PASSWORD = "test-password"
 
 
 def _redis() -> fakeredis.aioredis.FakeRedis:
@@ -30,10 +35,10 @@ def _redis() -> fakeredis.aioredis.FakeRedis:
     return fakeredis.aioredis.FakeRedis(decode_responses=True)
 
 
-def _store(redis: Any, *, max_messages: int = 40) -> SessionStore:
+def _store(redis: Any, *, user_id: str = "demo", max_messages: int = 40) -> SessionStore:
     """构造存储。"""
 
-    return SessionStore(redis, ttl_s=60, max_messages=max_messages)
+    return SessionStore(redis, user_id=user_id, ttl_s=60, max_messages=max_messages)
 
 
 async def test_append_and_load_roundtrip() -> None:
@@ -76,7 +81,7 @@ async def test_ttl_is_set() -> None:
     store = _store(redis)
     await store.append_messages("sess-0003", [ChatMessage(role=ChatRole.USER, content="hi")])
 
-    ttl = await redis.ttl("chat:session:sess-0003:messages")
+    ttl = await redis.ttl("chat:user:demo:session:sess-0003:messages")
 
     assert 0 < ttl <= 60
 
@@ -97,11 +102,32 @@ async def test_list_sessions_filters_expired() -> None:
     store = _store(redis)
     await store.append_messages("sess-aaaa", [ChatMessage(role=ChatRole.USER, content="a")])
     await store.append_messages("sess-bbbb", [ChatMessage(role=ChatRole.USER, content="b")])
-    await redis.delete("chat:session:sess-aaaa:messages")
+    await redis.delete("chat:user:demo:session:sess-aaaa:messages")
 
     sessions = await store.list_sessions()
 
     assert sessions == ["sess-bbbb"]
+
+
+async def test_users_are_isolated_in_same_session_id() -> None:
+    """两个用户使用同一 session_id 时，读写、索引、幂等键都互不可见。"""
+
+    redis = _redis()
+    alice = _store(redis, user_id="alice")
+    bob = _store(redis, user_id="bob")
+    await alice.append_messages(
+        "sess-shared", [ChatMessage(role=ChatRole.USER, content="A 的秘密")]
+    )
+
+    assert await bob.load_messages("sess-shared") == []
+    assert await bob.list_sessions() == []
+    assert await alice.list_sessions() == ["sess-shared"]
+
+    await bob.append_messages("sess-shared", [ChatMessage(role=ChatRole.USER, content="B 的问题")])
+    assert [m.content for m in await alice.load_messages("sess-shared")] == ["A 的秘密"]
+
+    assert await alice.acquire_request("req_shared_id") is True
+    assert await bob.acquire_request("req_shared_id") is True
 
 
 def test_estimate_tokens_prefers_overestimate() -> None:
@@ -183,10 +209,12 @@ async def test_chat_session_persists_and_reuses_history() -> None:
     """第二轮请求必须能拿到第一轮的问答。"""
 
     app = create_app()
+    settings = app.state.settings
     app.state.redis = _redis()
     fake = FakeClient()
     app.state.llm_client = fake
 
+    access_token = create_access_token(settings, subject=_TEST_USERNAME)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         async with client.stream(
@@ -196,7 +224,10 @@ async def test_chat_session_persists_and_reuses_history() -> None:
                 "session_id": "sess-e2e-1",
                 "messages": [{"role": "user", "content": "第一问"}],
             },
-            headers={"X-Request-ID": "req_e2e_0001"},
+            headers={
+                "Authorization": f"Bearer {access_token.token}",
+                "X-Request-ID": "req_e2e_0001",
+            },
         ) as response:
             await _collect(response)
 
@@ -207,7 +238,10 @@ async def test_chat_session_persists_and_reuses_history() -> None:
                 "session_id": "sess-e2e-1",
                 "messages": [{"role": "user", "content": "第二问"}],
             },
-            headers={"X-Request-ID": "req_e2e_0002"},
+            headers={
+                "Authorization": f"Bearer {access_token.token}",
+                "X-Request-ID": "req_e2e_0002",
+            },
         ) as response:
             await _collect(response)
 
@@ -225,20 +259,28 @@ async def test_duplicate_request_id_returns_409() -> None:
     app = create_app()
     app.state.redis = _redis()
     app.state.llm_client = FakeClient()
+    settings = app.state.settings
 
+    access_token = create_access_token(settings, subject=_TEST_USERNAME)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         first = await client.post(
             "/v1/chat/stream",
             json={"session_id": "sess-dup-1", "messages": [{"role": "user", "content": "hi"}]},
-            headers={"X-Request-ID": "req_dup_0001"},
+            headers={
+                "Authorization": f"Bearer {access_token.token}",
+                "X-Request-ID": "req_dup_0001",
+            },
         )
         assert first.status_code == 200
 
         second = await client.post(
             "/v1/chat/stream",
             json={"session_id": "sess-dup-1", "messages": [{"role": "user", "content": "hi"}]},
-            headers={"X-Request-ID": "req_dup_0001"},
+            headers={
+                "Authorization": f"Bearer {access_token.token}",
+                "X-Request-ID": "req_dup_0001",
+            },
         )
 
     assert second.status_code == 409

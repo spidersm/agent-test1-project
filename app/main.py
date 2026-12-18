@@ -1,12 +1,13 @@
 """FastAPI 应用入口。
 
 职责：
-    读取配置、装配中间件与异常处理器、创建依赖客户端、
-    注册就绪检查、挂载路由、初始化追踪、管理生命周期（含优雅停机）。
+    读取配置、装配中间件与异常处理器、创建依赖客户端与用量仓库、
+    注册就绪检查、初始化追踪、挂载路由、管理生命周期（含优雅停机）。
 边界：
-    不写业务逻辑；不建立数据库连接（客户端是惰性的）；业务逻辑放在 api/routes 与后续的 service 层。
+    不写业务逻辑；不建立数据库连接（客户端是惰性的，生命周期里只做必要的建表）。
 依赖：
-    app.core.*、app.infra.*、app.observability.*、app.middleware.*、app.resilience.*
+    app.core.*、app.infra.*、app.observability.*、app.middleware.*、app.resilience.*、
+    app.api.routes.*、app.llm.usage_store、app.models。
 """
 
 # 让 Python 3.7～3.10 下的类型注解全部变成惰性字符串，从而避免：
@@ -22,8 +23,10 @@ from functools import partial
 from fastapi import FastAPI
 from pydantic import BaseModel
 
+from app.api.routes.auth import router as auth_router
 from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
+from app.api.routes.usage import router as usage_router
 from app.core.config import AppEnv, Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.health import ReadinessRegistry
@@ -32,11 +35,14 @@ from app.infra.mysql import check_mysql, create_mysql_engine
 from app.infra.qdrant import check_qdrant, create_qdrant
 from app.infra.redis import check_redis, create_redis
 from app.llm.client import DeepSeekClient
+from app.llm.usage_store import UsageStore
 from app.middleware.request_id import RequestIDMiddleware
+from app.models import Base
 from app.observability.tracing import instrument_sqlalchemy, setup_tracing
 from app.resilience.breaker import CircuitBreaker
 from app.resilience.drain import DrainController
 from app.resilience.lease import StreamLeaseManager
+from app.resilience.rate_limit import SlidingWindowRateLimiter
 
 logger = get_logger(__name__)
 
@@ -63,8 +69,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         异步上下文管理器（yield 前为启动逻辑，yield 后为关闭逻辑）。
 
     作用：
-        - 启动：初始化日志、创建依赖客户端与模型客户端、注册就绪检查、给引擎挂 SQL 埋点、
-                创建韧性组件；
+        - 启动：初始化日志、创建依赖客户端与模型客户端、必要时建表、注册就绪检查、
+                给引擎挂 SQL 埋点、创建限流器/熔断器/租约/停机控制器/用量仓库；
         - 关闭：先 drain 等在途流结束，再按创建的逆序释放客户端，避免连接泄漏，并 flush 追踪数据。
     启动时：把配置挂到 app.state（后续依赖注入从这里取），初始化全局日志管道，并打印一次运行环境。
     关闭时：留一条日志，方便确认优雅停机是否生效。
@@ -83,13 +89,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.mysql = create_mysql_engine(settings)
     app.state.redis = create_redis(settings)
     app.state.qdrant = create_qdrant(settings)
+
+    # 本步用 create_all 自动建表；test 环境不依赖外部数据库，跳过。
+    # 上生产前应改为发布期迁移任务，避免"启动即要求数据库可用"。
+    if settings.app_env is not AppEnv.TEST:
+        async with app.state.mysql.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+
     # 模型客户端同样惰性：内部只建连接池，第一次调用才连
     app.state.llm_client = DeepSeekClient(settings)
 
     # 韧性组件：熔断器、并发租约、停机控制器
     app.state.breaker = CircuitBreaker(
-        failure_threshold=settings.breaker_failure_threshold,
         window_s=settings.breaker_window_s,
+        min_requests=settings.breaker_min_requests,
+        failure_rate=settings.breaker_failure_rate,
         open_s=settings.breaker_open_s,
         half_open_probes=settings.breaker_half_open_probes,
     )
@@ -100,6 +114,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         ttl_s=settings.stream_lease_ttl_s,
     )
     app.state.drain = DrainController(timeout_s=settings.drain_timeout_s)
+    # 按分钟限流与按请求落库的用量仓库
+    app.state.rate_limiter = SlidingWindowRateLimiter(
+        app.state.redis,
+        limit=settings.rate_limit_requests,
+        window_s=settings.rate_limit_window_s,
+    )
+    app.state.usage_store = UsageStore(app.state.mysql)
 
     # SQL 埋点必须等引擎创建之后再挂
     tracer_provider = app.state.tracer_provider
@@ -154,12 +175,16 @@ def create_app() -> FastAPI:
         中间件在路由之前注册
         异常处理器必须在应用开始接收请求前注册完毕，否则不会生效
 
+    作用：
+        追踪启用时会向 FastAPI 注入一层中间件，并修改全局 tracer provider。
+
     用工厂而不是直接写模块级 app，有两个好处：
     1. 测试可以为每类场景创建独立的应用实例；
     2. 配置在创建时读取一次，出错立刻暴露，而不是等到第一个请求。
     """
 
     settings = get_settings()
+
     application = FastAPI(
         title=settings.app_name,
         version=settings.app_version,
@@ -177,7 +202,11 @@ def create_app() -> FastAPI:
 
     # 探针路由
     application.include_router(health_router)
-    # 挂载对话路由
+    # 鉴权路由
+    application.include_router(auth_router)
+    # 用量路由
+    application.include_router(usage_router)
+    # 对话路由
     application.include_router(chat_router)
 
     # 追踪必须在应用开始接收请求前初始化：instrument_app 会给应用加中间件。
@@ -186,7 +215,7 @@ def create_app() -> FastAPI:
 
     @application.get("/", response_model=AppInfo, summary="服务信息")
     async def read_root() -> AppInfo:
-        """返回服务基本信息，用于确认部署的是哪个版本。
+        """返回服务基本信息。
 
         返回：
             服务名、版本、当前环境。

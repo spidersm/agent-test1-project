@@ -6,18 +6,21 @@
     2) 只对可重试错误做退避重试；
     3) 从 usage 提取 token 与缓存命中，算出成本；
     4) 401 时自动切到备用 Key；
-    5) 提供非流式 chat() 与流式 stream_chat()；chat 支持 JSON 模式。
+    5) 提供非流式 chat() 与流式 stream_chat()；chat 支持 JSON 模式；
+    6) 为流式调用创建 llm.chat generation span，读取 reasoning_content。
 
 边界：
-    不做 prompt 拼装（1.4）；不做熔断（1.5）；不做 SSE 编码（app.llm.stream）。
+    不做 prompt 拼装（prompts.py）；不做熔断（resilience/breaker）；不做 SSE 编码（stream.py）；
+    非流式 chat() 的 generation 埋点留到后续步骤统一补，本步只补当前流式网关使用的路径。
 
 依赖：
-    openai SDK（兼容 DeepSeek）、app.llm.*、app.core.*。
+    openai SDK（兼容 DeepSeek）、opentelemetry-api、app.llm.*、app.core.*。
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import random
 import time
 from collections.abc import AsyncGenerator, Sequence
@@ -31,6 +34,8 @@ import openai
 from openai import AsyncOpenAI, AsyncStream
 from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessageParam
 from openai.types.completion_usage import CompletionUsage
+from opentelemetry import trace
+from opentelemetry.trace import Span, Status, StatusCode
 
 from app.core.config import Settings
 from app.core.errors import (
@@ -45,6 +50,9 @@ from app.llm.stream import StreamChunk
 from app.llm.usage import TokenUsage, estimate_cost
 
 logger = get_logger(__name__)
+
+# 同一个 tracer 可以创建多个 span；provider 未初始化时是 no-op tracer
+_tracer = trace.get_tracer(__name__)
 
 # 退避参数：0.5s 起步，翻倍，最多 8s；再加 0–0.3s 抖动打散重试风暴
 _RETRY_BASE_S = 0.5
@@ -134,7 +142,7 @@ class DeepSeekClient:
             settings: 应用配置，提供 base_url / model / 超时 / 重试次数。
             keyring: 可选注入，测试时可传入预置 Key 的 Keyring。
 
-        副作用：
+        作用：
             构造 AsyncOpenAI 时会创建 httpx 连接池；进程退出前应调用 aclose()。
         """
 
@@ -281,7 +289,7 @@ class DeepSeekClient:
             temperature: 采样温度。
 
         返回：
-            异步迭代器，逐段产出 StreamChunk；最后一段可能带 usage。
+            异步生成器，逐段产出 StreamChunk；最后一段可能带 usage 与模型/Key 元数据。
 
         异常：
             InvalidArgumentError / InsufficientBalanceError
@@ -293,29 +301,75 @@ class DeepSeekClient:
             因为客户端已经看到部分内容，重来会导致重复文本。
         """
 
-        stream, key = await self._open_stream(messages, purpose, temperature)
-        completed = False
+        with _tracer.start_as_current_span("llm.chat") as span:
+            _set_llm_request_attributes(
+                span,
+                messages,
+                model=self._settings.deepseek_model,
+                temperature=temperature,
+            )
+            stream, key = await self._open_stream(messages, purpose, temperature)
+            span.set_attribute("key.alias", key.alias)
+            completed = False
+            usage: TokenUsage | None = None
+            response_model = self._settings.deepseek_model
+            content_parts: list[str] = []
+            reasoning_chars = 0
 
-        try:
-            async for chunk in stream:
-                if chunk.usage is not None:
-                    yield StreamChunk(usage=_to_token_usage(chunk.usage))
+            try:
+                async for chunk in stream:
+                    if chunk.usage is not None:
+                        usage = _to_token_usage(chunk.usage)
+                        if chunk.model:
+                            response_model = chunk.model
+                        yield StreamChunk(
+                            usage=usage,
+                            model=chunk.model,
+                            key_alias=key.alias,
+                        )
 
-                if not chunk.choices:
-                    continue
+                    if not chunk.choices:
+                        continue
 
-                choice = chunk.choices[0]
-                delta = choice.delta.content or ""
-                if delta:
-                    yield StreamChunk(delta=delta, finish_reason=choice.finish_reason)
+                    choice = chunk.choices[0]
+                    if chunk.model:
+                        response_model = chunk.model
+                    text = choice.delta.content or ""
+                    reasoning = _reasoning_content(choice.delta)
+                    if text:
+                        content_parts.append(text)
+                    if reasoning:
+                        reasoning_chars += len(reasoning)
+                    if text or reasoning or choice.finish_reason is not None:
+                        yield StreamChunk(
+                            delta=text,
+                            reasoning=reasoning,
+                            finish_reason=choice.finish_reason,
+                            model=chunk.model,
+                            key_alias=key.alias,
+                        )
 
-            completed = True
-        finally:
-            # 无论正常结束、异常还是被取消，都必须关闭上游流：
-            # 否则模型会继续生成、继续计费，连接也会泄漏
-            await stream.close()
+                completed = True
+            finally:
+                # 无论正常结束、异常还是被取消，都必须关闭上游流：
+                # 否则模型会继续生成、继续计费，连接也会泄漏
+                await stream.close()
+                if completed:
+                    self._keyring.mark_healthy(key)
+
             if completed:
-                self._keyring.mark_healthy(key)
+                content = "".join(content_parts)
+                cost = estimate_cost(response_model, usage) if usage is not None else None
+                _set_llm_response_attributes(
+                    span,
+                    model=response_model,
+                    key_alias=key.alias,
+                    output=content,
+                    usage=usage,
+                    cost_cny=cost,
+                    reasoning_chars=reasoning_chars,
+                )
+                span.set_status(Status(StatusCode.OK))
 
     async def _open_stream(
         self,
@@ -402,7 +456,7 @@ class DeepSeekClient:
         temperature: float,
         response_format: dict[str, str] | None = None,
     ) -> ChatCompletion:
-        """用指定 Key 发一次请求（不含重试）。
+        """用指定 Key 发一次非流式请求（不含重试）。
 
         参数：
             key: 本次使用的 Key。
@@ -413,7 +467,7 @@ class DeepSeekClient:
         返回：
             OpenAI 兼容的 ChatCompletion 对象。
 
-        副作用：
+        作用：
             发起一次 HTTP 请求；SDK 的异常统一包装成 UpstreamFailureError，由 chat() 按类别处理。
         """
         # with_options：复用连接池，只替换鉴权头
@@ -562,6 +616,108 @@ class DeepSeekClient:
             cost_cny=cost,
             latency_ms=int((time.perf_counter() - started) * 1000),
         )
+
+
+# 新增流式生成埋点辅助函数
+def _set_llm_request_attributes(
+    span: Span,
+    messages: Sequence[ChatCompletionMessageParam],
+    *,
+    model: str,
+    temperature: float,
+) -> None:
+    """写入 generation span 的请求属性。
+
+    参数：
+        span: 当前 llm.chat span。
+        messages: 发给模型的完整消息（含 system 与历史）。
+        model: 请求的模型名。
+        temperature: 采样温度。
+
+    返回：
+        无。
+
+    作用：
+        直接修改 span 属性；不修改请求本身。
+
+    规则：
+        input 保存完整消息数组；Langfuse 用 langfuse.observation.input 展示生成入参。
+    """
+
+    span.set_attribute("langfuse.observation.type", "generation")
+    span.set_attribute("gen_ai.system", "deepseek")
+    span.set_attribute("gen_ai.request.model", model)
+    span.set_attribute("gen_ai.request.temperature", temperature)
+    span.set_attribute(
+        "langfuse.observation.input",
+        json.dumps(list(messages), ensure_ascii=False, separators=(",", ":"), default=str),
+    )
+
+
+def _set_llm_response_attributes(
+    span: Span,
+    *,
+    model: str,
+    key_alias: str,
+    output: str,
+    usage: TokenUsage | None,
+    cost_cny: Decimal | None,
+    reasoning_chars: int,
+) -> None:
+    """写入 generation span 的响应属性。
+
+    参数：
+        span: 当前 llm.chat span。
+        model: 上游实际返回的模型名。
+        key_alias: 本次使用的 Key 别名。
+        output: 最终正文（不包含思考文本）。
+        usage: token 用量；上游没有返回时为 None。
+        cost_cny: 人民币成本；没有 usage 时为 None。
+        reasoning_chars: 思考文本字符数。
+
+    返回：
+        无。
+
+    作用：
+        直接修改 span 属性，不落库；成本落库由 usage_store 完成。
+    """
+
+    span.set_attribute("langfuse.observation.output", output)
+    span.set_attribute("langfuse.observation.model.name", model)
+    span.set_attribute("gen_ai.response.model", model)
+    span.set_attribute("key.alias", key_alias)
+    span.set_attribute("llm.reasoning_chars", reasoning_chars)
+
+    if usage is not None:
+        span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
+        span.set_attribute("gen_ai.usage.output_tokens", usage.completion_tokens)
+        span.set_attribute("cache.hit_tokens", usage.cache_hit_tokens)
+        if cost_cny is not None:
+            span.set_attribute("cost.cny", str(cost_cny))
+
+
+def _reasoning_content(delta: object) -> str:
+    """读取 DeepSeek 流式 delta 中的 reasoning_content 扩展字段。
+
+    参数:
+        delta: OpenAI SDK 的 delta 对象；DeepSeek 可能把思考文本放在扩展字段中。
+
+    返回：
+        思考文本；字段不存在或类型不对时返回空字符串。
+
+    规则：
+        先看 model_extra（SDK 允许额外字段时），再退回 getattr；
+        不因为可选字段缺失而让整个流失败。
+    """
+
+    extra = getattr(delta, "model_extra", None)
+    if isinstance(extra, dict):
+        value = extra.get("reasoning_content")
+        if isinstance(value, str):
+            return value
+
+    value = getattr(delta, "reasoning_content", None)
+    return value if isinstance(value, str) else ""
 
 
 def _to_token_usage(usage: CompletionUsage | None) -> TokenUsage:
