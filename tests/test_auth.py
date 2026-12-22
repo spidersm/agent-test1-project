@@ -50,7 +50,10 @@ def test_password_hash_roundtrip_and_tamper() -> None:
     assert verify_password("wrong-password", encoded) is False
     assert "correct-password" not in encoded
     # 篡改任何一个字符都不应通过
-    assert verify_password("correct-password", encoded[:-1] + "A") is False
+    assert (
+        verify_password("correct-password", encoded[:-1] + ("B" if encoded[-1] == "A" else "A"))
+        is False
+    )
 
 
 def test_jwt_roundtrip_and_expiry() -> None:
