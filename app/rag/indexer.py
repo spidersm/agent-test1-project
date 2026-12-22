@@ -1,0 +1,340 @@
+# 文件：app/rag/indexer.py
+"""幂等向量入库。
+
+职责：
+    把 ParsedDocument 切分、本地编码并写入 Qdrant：
+    用 chunk_hash 做内容寻址，同一文档重复导入不重复写；
+    文档更新时只编码并写入变化块，删除失效旧块，元数据变化只更新 payload。
+
+边界：
+    不负责下载/加载文档（2.1）、不提供检索接口（2.4）、不写业务数据库；
+    不做权限过滤；连接与集合名由调用方注入。
+
+依赖：
+    qdrant-client；app.rag.embedder / splitter / models。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any, Final
+
+from qdrant_client import AsyncQdrantClient, models
+
+from app.rag.embedder import Embedder
+from app.rag.models import ParsedDocument
+from app.rag.splitter import Chunk, split_document
+
+DEFAULT_COLLECTION_NAME: Final[str] = "rag_chunks"
+# 更新文档时按 doc_id 过滤；source 供按文件过滤，后续权限/时间字段在对应步骤补。
+_PAYLOAD_KEYWORD_FIELDS: Final[tuple[str, ...]] = ("doc_id", "source")
+# scroll 每页条数；限制单次响应大小，同时按 next_page_offset 翻页取全量。
+_SCROLL_PAGE_SIZE: Final[int] = 256
+# upsert 每批点数；限制单次请求体大小。
+_UPSERT_BATCH_SIZE: Final[int] = 64
+
+
+@dataclass(frozen=True, slots=True)
+class IndexResult:
+    """一次入库的结果统计。
+
+    Attributes:
+        doc_id: 文档 ID。
+        total_chunks: 新版本切分出的块总数。
+        embedded_chunks: 本次实际送去编码的块数（仅新点）。
+        upserted_chunks: 本次写入/覆盖的点数。
+        payload_updated_chunks: 内容未变、仅 payload 更新的块数。
+        deleted_chunks: 删除的旧版本失效块数。
+        unchanged_chunks: 点与 payload 都未变化的块数。
+        embed_seconds: 本次编码耗时（秒）；没有新块时为 0。
+    """
+
+    doc_id: str
+    total_chunks: int
+    embedded_chunks: int
+    upserted_chunks: int
+    payload_updated_chunks: int
+    deleted_chunks: int
+    unchanged_chunks: int
+    embed_seconds: float
+
+
+class Indexer:
+    """将 ParsedDocument 幂等写入 Qdrant 的索引器。"""
+
+    def __init__(
+        self,
+        client: AsyncQdrantClient,
+        embedder: Embedder,
+        *,
+        collection_name: str = DEFAULT_COLLECTION_NAME,
+    ) -> None:
+        """创建索引器。
+
+        参数：
+            client: 异步 Qdrant 客户端；测试可传 AsyncQdrantClient(":memory:")。
+            embedder: 向量化实现；测试可传实现 Embedder 协议的假对象。
+            collection_name: 集合名，不能为空；默认 rag_chunks。
+
+        返回：
+            无。
+
+        异常：
+            ValueError: collection_name 为空白时抛出。
+
+        作用：
+            构造时不做网络 IO、不创建集合；首次 ensure_collection / index_document
+            时才确保集合存在。
+        """
+
+        if not collection_name.strip():
+            raise ValueError("collection_name 不能为空")
+        self._client = client
+        self._embedder = embedder
+        self._collection_name = collection_name
+        self._collection_ready = False
+        self._ensure_lock = asyncio.Lock()
+
+    async def ensure_collection(self) -> None:
+        """确保集合与 payload 索引存在，并校验向量维度。
+
+        返回：
+            无。
+
+        异常：
+            ValueError: 已存在集合的向量维度与当前编码器不一致时抛出。
+            Exception: Qdrant 创建集合或索引失败时原样上抛。
+
+        作用：
+            首次成功调用会创建 collection 与 payload 索引；成功后缓存就绪状态。
+            集合维度建库后不可修改，因此维度不一致必须尽早失败。
+        """
+
+        if self._collection_ready:
+            return
+        async with self._ensure_lock:
+            if self._collection_ready:
+                return
+            if not await self._client.collection_exists(self._collection_name):
+                try:
+                    await self._client.create_collection(
+                        collection_name=self._collection_name,
+                        vectors_config=models.VectorParams(
+                            size=self._embedder.dimension,
+                            distance=models.Distance.COSINE,
+                        ),
+                    )
+                except Exception:
+                    # 多个 worker 可能同时判断“不存在”；另一个先建成功时继续，
+                    # 只有确实仍不存在才把原异常抛出
+                    if not await self._client.collection_exists(self._collection_name):
+                        raise
+            info = await self._client.get_collection(self._collection_name)
+            vectors = info.config.params.vectors
+            if (
+                isinstance(vectors, models.VectorParams)
+                and vectors.size != self._embedder.dimension
+            ):
+                raise ValueError(
+                    f"Qdrant 集合 {self._collection_name} 的向量维度为 {vectors.size}，"
+                    f"与编码器维度 {self._embedder.dimension} 不一致；建库后维度不可修改"
+                )
+            existing_fields = set(info.payload_schema or {})
+            for field_name in _PAYLOAD_KEYWORD_FIELDS:
+                if field_name in existing_fields:
+                    continue
+                try:
+                    await self._client.create_payload_index(
+                        collection_name=self._collection_name,
+                        field_name=field_name,
+                        field_schema=models.PayloadSchemaType.KEYWORD,
+                        wait=True,
+                    )
+                except Exception:
+                    # 多个 worker 同时建索引时，另一个成功即可；重新读取 schema 判断
+                    refreshed = await self._client.get_collection(self._collection_name)
+                    if field_name not in (refreshed.payload_schema or {}):
+                        raise
+            self._collection_ready = True
+
+    async def index_document(self, document: ParsedDocument) -> IndexResult:
+        """把一份解析结果幂等写入 Qdrant。
+
+        参数：
+            document: 步骤 2.1 解析出的文档；使用 meta 与 blocks。
+
+        返回：
+            IndexResult，记录本次新增、复用、删除与 payload 更新的块数。
+
+        异常：
+            ValueError: Qdrant 集合维度不匹配（由 ensure_collection 抛出）。
+            RuntimeError: 编码器返回的向量数量与待编码块数不一致。
+            Exception: Qdrant 或编码器失败时原样上抛，调用方任务可重试。
+
+        作用：
+            - 按 chunk_hash 对应的确定性 UUID 写入点；
+            - 删除该文档已不存在于新版本的旧块；
+            - 元数据变化但内容未变时只更新 payload，不重新编码。
+
+        幂等性：
+            相同 document 重复调用不会新增或删除点，第二次 embedded/upserted 为 0。
+            更新顺序为：先准备新向量，再删除失效旧点，最后写入新点。
+        """
+
+        await self.ensure_collection()
+        chunks = split_document(document)
+        new_points = self._build_new_points(document, chunks)
+        existing = await self._fetch_doc_points(document.meta.doc_id)
+        existing_by_id = {str(point.id): point for point in existing}
+
+        new_ids = {point_id for point_id, _, _ in new_points}
+        old_ids = set(existing_by_id)
+        stale_ids = old_ids - new_ids
+
+        # 只有不存在的点才需要编码；内容寻址命中旧点的向量可以直接复用
+        to_embed = [item for item in new_points if item[0] not in existing_by_id]
+        # 内容没变但 payload 变了（标题、版本、页码、chunk_index 等），只更新 payload
+        payload_updates = [
+            (point_id, payload)
+            for point_id, _, payload in new_points
+            if point_id in existing_by_id and existing_by_id[point_id].payload != payload
+        ]
+        unchanged_chunks = len(new_points) - len(to_embed) - len(payload_updates)
+
+        embed_seconds = 0.0
+        vectors: list[list[float]] = []
+        if to_embed:
+            texts = [chunk.text for _, chunk, _ in to_embed]
+            started = time.perf_counter()  # 高精度的性能分析和时间测量
+            vectors = await self._embedder.embed_passages(texts)
+            embed_seconds = time.perf_counter() - started
+            if len(vectors) != len(to_embed):
+                raise RuntimeError(f"编码器返回 {len(vectors)} 个向量，期望 {len(to_embed)} 个")
+
+        # 先删失效旧点，再写新点；先编码再删除，避免编码失败时整篇文档已消失
+        if stale_ids:
+            # Qdrant 模型字段是 list[ExtendedPointId]（int | str），用 list[Any]
+            # 避免 list[str] 因泛型不变性导致的 mypy 误报
+            stale_point_ids: list[Any] = list(stale_ids)
+            await self._client.delete(
+                collection_name=self._collection_name,
+                points_selector=models.PointIdsList(points=stale_point_ids),
+                wait=True,
+            )
+
+        points = [
+            models.PointStruct(id=point_id, vector=vector, payload=payload)
+            for (point_id, _, payload), vector in zip(to_embed, vectors, strict=True)
+        ]
+        for start in range(0, len(points), _UPSERT_BATCH_SIZE):
+            await self._client.upsert(
+                collection_name=self._collection_name,
+                points=points[start : start + _UPSERT_BATCH_SIZE],
+                wait=True,
+            )
+
+        for point_id, payload in payload_updates:
+            payload_point_ids: list[Any] = [point_id]
+            await self._client.set_payload(
+                collection_name=self._collection_name,
+                payload=payload,
+                points=payload_point_ids,
+                wait=True,
+            )
+
+        return IndexResult(
+            doc_id=document.meta.doc_id,
+            total_chunks=len(new_points),
+            embedded_chunks=len(to_embed),
+            upserted_chunks=len(points),
+            payload_updated_chunks=len(payload_updates),
+            deleted_chunks=len(stale_ids),
+            unchanged_chunks=unchanged_chunks,
+            embed_seconds=embed_seconds,
+        )
+
+    def _build_new_points(
+        self,
+        document: ParsedDocument,
+        chunks: list[Chunk],
+    ) -> list[tuple[str, Chunk, dict[str, Any]]]:
+        """为每个 chunk 生成确定性点 ID 与 payload。
+
+        参数：
+            document: 解析结果，提供 doc_id 与元数据。
+            chunks: 切分后的块，顺序即 chunk_index。
+
+        返回：
+            (点 ID, chunk, payload) 三元组列表；点 ID 是 UUID 字符串。
+
+        规则：
+            ID = uuid5(NAMESPACE_URL, f"agent-lab/rag/{doc_id}/{chunk_hash}/{occurrence}")；
+            occurrence 区分同一文档内内容完全相同的 chunk，保证相同输入得到相同 ID。
+        """
+
+        doc_id = document.meta.doc_id
+        occurrences: dict[str, int] = {}
+        result: list[tuple[str, Chunk, dict[str, Any]]] = []
+        for chunk in chunks:
+            occurrence = occurrences.get(chunk.chunk_hash, 0)
+            occurrences[chunk.chunk_hash] = occurrence + 1
+            point_id = str(
+                uuid.uuid5(
+                    uuid.NAMESPACE_URL,
+                    f"agent-lab/rag/{doc_id}/{chunk.chunk_hash}/{occurrence}",
+                )
+            )
+            payload: dict[str, Any] = {
+                "doc_id": doc_id,
+                "title": document.meta.title,
+                "source": document.meta.source,
+                "version": document.meta.version,
+                "page": chunk.page,
+                "heading_path": list(chunk.heading_path),
+                "chunk_index": chunk.chunk_index,
+                "chunk_hash": chunk.chunk_hash,
+                "text": chunk.text,
+            }
+            result.append((point_id, chunk, payload))
+        return result
+
+    async def _fetch_doc_points(self, doc_id: str) -> list[models.Record]:
+        """按 doc_id 读取该文档在 Qdrant 中的全部点（不含向量）。
+
+        参数：
+            doc_id: 业务文档 ID。
+
+        返回：
+            所有匹配点的列表；没有时返回空列表。
+
+        作用：
+            只读 Qdrant；按 next_page_offset 翻页，避免大文档只读到第一页。
+        """
+
+        scroll_filter = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="doc_id",
+                    match=models.MatchValue(value=doc_id),
+                )
+            ]
+        )
+        records: list[models.Record] = []
+        offset: Any = None
+        while True:
+            page, next_offset = await self._client.scroll(
+                collection_name=self._collection_name,
+                scroll_filter=scroll_filter,
+                limit=_SCROLL_PAGE_SIZE,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            records.extend(page)
+            if next_offset is None:
+                break
+            offset = next_offset
+        return records

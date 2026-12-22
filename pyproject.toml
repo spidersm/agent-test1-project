@@ -31,6 +31,8 @@ dependencies = [
     "pypdf>=7.4.2",
     "python-docx>=1.2.0",
     "markdown-it-py>=4.4.0",
+    "fastembed>=0.10.0",
+    "langchain-text-splitters>=1.2.0",
 ]
 
 # 开发期依赖：不进生产镜像
