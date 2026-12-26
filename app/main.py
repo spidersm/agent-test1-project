@@ -26,6 +26,7 @@ from pydantic import BaseModel
 from app.api.routes.auth import router as auth_router
 from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
+from app.api.routes.kb import router as kb_router
 from app.api.routes.usage import router as usage_router
 from app.core.config import AppEnv, Settings, get_settings
 from app.core.errors import register_exception_handlers
@@ -208,6 +209,8 @@ def create_app() -> FastAPI:
     application.include_router(usage_router)
     # 对话路由
     application.include_router(chat_router)
+    # 知识库路由
+    application.include_router(kb_router)
 
     # 追踪必须在应用开始接收请求前初始化：instrument_app 会给应用加中间件。
     # 放在最后注册，让它成为最外层中间件，span 才能覆盖整个请求。

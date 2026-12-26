@@ -38,7 +38,7 @@ class _FakeTextEmbedding:
     last_instance: _FakeTextEmbedding | None = None
     delay_s = 0.0
 
-    def __init__(self, *, model_name: str = "") -> None:
+    def __init__(self, *, model_name: str = "", **kwargs) -> None:
         """记录一次模型加载。
 
         参数：
@@ -53,6 +53,9 @@ class _FakeTextEmbedding:
         self.active = 0
         self.max_active = 0
         self._lock = threading.Lock()
+        self.kwargs = kwargs
+        # 如需断言 cache_dir 被传入，可以记录：
+        self.cache_dir = kwargs.get("cache_dir")
 
     def _enter(self) -> None:
         """记录一次并发进入。"""

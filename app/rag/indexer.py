@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from qdrant_client import AsyncQdrantClient, models
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app.rag.embedder import Embedder
 from app.rag.models import ParsedDocument
@@ -35,6 +36,12 @@ _PAYLOAD_KEYWORD_FIELDS: Final[tuple[str, ...]] = ("doc_id", "source")
 _SCROLL_PAGE_SIZE: Final[int] = 256
 # upsert 每批点数；限制单次请求体大小。
 _UPSERT_BATCH_SIZE: Final[int] = 64
+
+# Qdrant 多进程并发建集合时，元数据已可见但 shard 未就绪会短暂返回 500；
+# 仅对这种瞬态错误做有界退避重试，避免 worker 启动时直接失败。
+_READY_MAX_ATTEMPTS: Final[int] = 8
+_READY_BASE_DELAY_S: Final[float] = 0.1
+_READY_MAX_DELAY_S: Final[float] = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +139,9 @@ class Indexer:
                     # 只有确实仍不存在才把原异常抛出
                     if not await self._client.collection_exists(self._collection_name):
                         raise
-            info = await self._client.get_collection(self._collection_name)
+            # info = await self._client.get_collection(self._collection_name)
+            # 改用带重试的集合读取，等待 shard 就绪
+            info = await self._get_collection_with_retry()
             vectors = info.config.params.vectors
             if (
                 isinstance(vectors, models.VectorParams)
@@ -155,10 +164,44 @@ class Indexer:
                     )
                 except Exception:
                     # 多个 worker 同时建索引时，另一个成功即可；重新读取 schema 判断
-                    refreshed = await self._client.get_collection(self._collection_name)
+                    # refreshed = await self._client.get_collection(self._collection_name)
+                    # 建索引竞态后的重读也走重试辅助方法
+                    refreshed = await self._get_collection_with_retry()
                     if field_name not in (refreshed.payload_schema or {}):
                         raise
             self._collection_ready = True
+
+    # 增加集合读取重试辅助方法
+    async def _get_collection_with_retry(self) -> models.CollectionInfo:
+        """读取集合信息；对 Qdrant 创建竞态的 500 做有界退避重试。
+
+        返回：
+            Qdrant 的 CollectionInfo。
+
+        异常：
+            UnexpectedResponse: 重试耗尽或遇到非瞬态错误时原样抛出。
+
+        作用：
+            等待新集合的 shard 完成初始化；仅重试包含
+            "0 of 0 read operations failed" 的 500，不掩盖真实故障。
+        """
+
+        for attempt in range(_READY_MAX_ATTEMPTS):
+            try:
+                return await self._client.get_collection(self._collection_name)
+            except UnexpectedResponse as exc:
+                content = exc.content or b""
+                is_initializing = (
+                    exc.status_code == 500 and b"0 of 0 read operations failed" in content
+                )
+                if not is_initializing or attempt == _READY_MAX_ATTEMPTS - 1:
+                    raise
+                delay = min(
+                    _READY_BASE_DELAY_S * (2**attempt),
+                    _READY_MAX_DELAY_S,
+                )
+                await asyncio.sleep(delay)
+        raise RuntimeError("重试循环意外结束：既未返回也未抛出异常")
 
     async def index_document(self, document: ParsedDocument) -> IndexResult:
         """把一份解析结果幂等写入 Qdrant。

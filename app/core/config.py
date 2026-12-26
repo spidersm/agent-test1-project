@@ -160,6 +160,32 @@ class Settings(BaseSettings):
     langfuse_public_key: SecretStr = SecretStr("")
     langfuse_secret_key: SecretStr = SecretStr("")
 
+    # ------------------------ 知识库摄取 / Celery --------------------
+    # 队列与结果使用独立 Redis 库，不能与 app 的 redis_db 混用。
+    celery_broker_db: int = Field(default=1, ge=0, le=15)
+    celery_result_db: int = Field(default=2, ge=0, le=15)
+    # Qdrant collection 名；建库后不要随意改，否则旧数据留在旧集合。
+    rag_collection_name: str = Field(default="rag_chunks", min_length=1, max_length=64)
+    # API 与 worker 必须挂载同一份共享存储；相对路径以进程工作目录为基准。
+    kb_upload_dir: str = Field(default="var/kb_uploads", min_length=1)
+    # 单文件上限 50 MiB；流式上传过程中超限即拒绝，不把整个文件读进内存。
+    kb_max_upload_bytes: int = Field(default=50 * 1024 * 1024, ge=1, le=2 * 1024 * 1024 * 1024)
+    # 流式写盘分片大小 1 MiB。
+    kb_upload_chunk_bytes: int = Field(default=1024 * 1024, ge=65536, le=8 * 1024 * 1024)
+    # 任务状态在 Redis 中保留 7 天。
+    kb_task_status_ttl_s: int = Field(default=604800, ge=300, le=2592000)
+    # 摄取任务最多重试 3 次；重试间隔起点 5 秒，按指数退避。
+    ingest_max_retries: int = Field(default=3, ge=0, le=10)
+    ingest_retry_backoff_s: float = Field(default=5.0, gt=0, le=600)
+    # 软超时让任务有机会清理，硬超时必须严格大于软超时。
+    ingest_soft_time_limit_s: int = Field(default=1800, ge=30, le=7200)
+    ingest_time_limit_s: int = Field(default=1900, ge=60, le=7200)
+    # Celery worker 并发进程数；CPU 推理与 API 共享机器时不要开太大。
+    ingest_worker_concurrency: int = Field(default=2, ge=1, le=16)
+
+    # FASTEMBED缓存目录
+    fastembed_cache_path: str = Field(default=".cache/fastembed", min_length=1)
+
     @model_validator(mode="after")
     def _validate(self) -> Settings:
         """跨字段校验：数值关系 + 当前环境必需的 Key。"""
@@ -202,6 +228,13 @@ class Settings(BaseSettings):
             raise ValueError(f"JWT_SECRET 至少需要 {_JWT_SECRET_MIN_CHARS} 个字符")
         if _is_blank(self.auth_demo_password_hash):
             raise ValueError("必须设置 AUTH_DEMO_PASSWORD_HASH")
+
+        # 校验 Celery 参数
+        # 7) Celery 三个 Redis 库必须互不混用；硬超时必须大于软超时
+        if len({self.redis_db, self.celery_broker_db, self.celery_result_db}) != 3:
+            raise ValueError("REDIS_DB、CELERY_BROKER_DB、CELERY_RESULT_DB 必须使用三个不同的库")
+        if self.ingest_time_limit_s <= self.ingest_soft_time_limit_s:
+            raise ValueError("INGEST_TIME_LIMIT_S 必须大于 INGEST_SOFT_TIME_LIMIT_S")
 
         return self
 

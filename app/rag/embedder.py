@@ -17,9 +17,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Final, Protocol
 
 from fastembed import TextEmbedding
+
+from app.core.config import get_settings
 
 # 路线锁定的模型：512 维、中文、MIT；换模型必须同步改 Qdrant 集合维度。
 EMBEDDING_MODEL_NAME: Final[str] = "BAAI/bge-small-zh-v1.5"
@@ -90,6 +93,12 @@ class FastEmbedder:
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._load_lock = asyncio.Lock()
         self._model: TextEmbedding | None = None
+
+        settings = get_settings()
+        p = Path(settings.fastembed_cache_path).expanduser()
+        if not p.is_absolute():
+            p = Path.cwd() / p
+        self._cache_dir = str(p.resolve())
 
     @property
     def dimension(self) -> int:
@@ -182,7 +191,10 @@ class FastEmbedder:
         async with self._load_lock:
             if self._model is None:
                 self._model = await asyncio.to_thread(
-                    TextEmbedding, model_name=EMBEDDING_MODEL_NAME
+                    TextEmbedding,
+                    model_name=EMBEDDING_MODEL_NAME,
+                    cache_dir=self._cache_dir,  # 必须是你下载模型的那个绝对路径
+                    local_files_only=True,  # 关键：禁止任何联网
                 )
         return self._model
 
