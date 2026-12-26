@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Final, Protocol
@@ -188,8 +189,10 @@ class FastEmbedder:
 
         if self._model is not None:
             return self._model
+
         async with self._load_lock:
             if self._model is None:
+                os.environ.setdefault("HF_HUB_OFFLINE", "1")
                 self._model = await asyncio.to_thread(
                     TextEmbedding,
                     model_name=EMBEDDING_MODEL_NAME,

@@ -1,0 +1,30 @@
+{"id": "rag-001", "question": "年假天数按累计工作年限如何划分？", "expected_keywords": ["满 1 年不满 10 年", "5 天", "满 10 年不满 20 年", "10 天", "15 天"], "expected_doc_ids": ["hr_leave"], "type": "fact", "difficulty": "easy"}
+{"id": "rag-002", "question": "请病假需要提供什么证明材料？", "expected_keywords": ["病假证明", "二级及以上医院", "3 个工作日"], "expected_doc_ids": ["hr_leave"], "type": "fact", "difficulty": "easy"}
+{"id": "rag-003", "question": "出差住宿一类城市每人每晚的限额是多少？", "expected_keywords": ["一类城市", "600 元"], "expected_doc_ids": ["expense_travel"], "type": "fact", "difficulty": "easy"}
+{"id": "rag-004", "question": "员工报销应在费用发生后多少天内提交？", "expected_keywords": ["30 天"], "expected_doc_ids": ["expense_travel"], "type": "fact", "difficulty": "easy"}
+{"id": "rag-005", "question": "公司账号密码的长度和更换周期有什么要求？", "expected_keywords": ["12 位", "90 天", "60 天"], "expected_doc_ids": ["it_security"], "type": "fact", "difficulty": "medium"}
+{"id": "rag-006", "question": "新员工的试用期是多长时间？", "expected_keywords": ["3 个月"], "expected_doc_ids": ["onboarding"], "type": "fact", "difficulty": "easy"}
+{"id": "rag-007", "question": "工作日加班到几点以后可以享受加班餐补，标准是多少？", "expected_keywords": ["20:30", "30 元"], "expected_doc_ids": ["attendance_remote"], "type": "fact", "difficulty": "medium"}
+{"id": "rag-008", "question": "采购金额在多少以上需要邀请三家供应商比价？", "expected_keywords": ["10000 元", "3 家"], "expected_doc_ids": ["procurement"], "type": "fact", "difficulty": "medium"}
+{"id": "rag-009", "question": "采购合同签订前必须经过哪个部门审核？", "expected_keywords": ["法务部"], "expected_doc_ids": ["procurement"], "type": "fact", "difficulty": "easy"}
+{"id": "rag-010", "question": "员工每周和每月远程办公的天数上限分别是多少？", "expected_keywords": ["2 天", "6 天"], "expected_doc_ids": ["attendance_remote"], "type": "fact", "difficulty": "medium"}
+{"id": "rag-011", "question": "新员工入职当天可以领取哪些物品？", "expected_keywords": ["笔记本电脑", "工牌", "办公用品"], "expected_doc_ids": ["onboarding"], "type": "fact", "difficulty": "easy"}
+{"id": "rag-012", "question": "出差伙食补贴标准是多少，当日往返不足 4 小时有补贴吗？", "expected_keywords": ["80 元", "不足 4 小时", "不发放"], "expected_doc_ids": ["expense_travel"], "type": "fact", "difficulty": "medium"}
+{"id": "rag-013", "question": "病假在 6 个月以内，病假工资按什么比例发放？", "expected_keywords": ["60%", "70%", "80%"], "expected_doc_ids": ["hr_leave"], "type": "fact", "difficulty": "medium"}
+{"id": "rag-014", "question": "员工离职当天 IT 部门什么时候停用其账号？", "expected_keywords": ["17:00"], "expected_doc_ids": ["it_security"], "type": "fact", "difficulty": "easy"}
+{"id": "rag-015", "question": "合同金额在 50000 元以上的采购合同需要谁审批？", "expected_keywords": ["分管副总经理", "总经理"], "expected_doc_ids": ["procurement"], "type": "fact", "difficulty": "medium"}
+{"id": "rag-016", "question": "出差住宿一类城市和二类城市的限额分别是多少？", "expected_keywords": ["600 元", "450 元"], "expected_doc_ids": ["expense_travel"], "type": "compare", "difficulty": "easy"}
+{"id": "rag-017", "question": "普通系统账号和管理员账号的密码更换周期有什么不同？", "expected_keywords": ["90 天", "60 天"], "expected_doc_ids": ["it_security"], "type": "compare", "difficulty": "medium"}
+{"id": "rag-018", "question": "婚假和产假分别可以休多少天？", "expected_keywords": ["婚假 10 天", "产假 158 天"], "expected_doc_ids": ["hr_leave"], "type": "compare", "difficulty": "easy"}
+{"id": "rag-019", "question": "工作日加班到 20:30 和 22:00 以后分别可以享受什么？", "expected_keywords": ["加班餐补", "30 元", "出租车费用"], "expected_doc_ids": ["attendance_remote"], "type": "compare", "difficulty": "medium"}
+{"id": "rag-020", "question": "采购金额在 5000 元以下和 20000 元以上的审批流程有什么不同？", "expected_keywords": ["部门负责人", "总经理"], "expected_doc_ids": ["procurement"], "type": "compare", "difficulty": "medium"}
+{"id": "rag-021", "question": "出差乘坐高铁时，二等座和一等座分别有什么规定？", "expected_keywords": ["二等座", "6 小时", "一等座"], "expected_doc_ids": ["expense_travel"], "type": "compare", "difficulty": "easy"}
+{"id": "rag-022", "question": "新员工入职当天领取的笔记本电脑，在使用时对密码和锁屏有什么安全要求？", "expected_keywords": ["笔记本电脑", "12 位", "锁屏"], "expected_doc_ids": ["onboarding", "it_security"], "type": "multi_hop", "difficulty": "hard"}
+{"id": "rag-023", "question": "员工远程办公期间如果需要访问公司内部数据库，需要遵守哪些安全规定？", "expected_keywords": ["远程办公", "VPN", "数据库"], "expected_doc_ids": ["attendance_remote", "it_security"], "type": "multi_hop", "difficulty": "hard"}
+{"id": "rag-024", "question": "加班后的调休和年假在申请与使用期限上分别有什么要求？", "expected_keywords": ["调休", "3 个月", "年假", "提前"], "expected_doc_ids": ["attendance_remote", "hr_leave"], "type": "multi_hop", "difficulty": "medium"}
+{"id": "rag-025", "question": "出差期间加班到 22:00 以后的出租车费用可以报销吗？", "expected_keywords": ["22:00", "出租车费用", "报销"], "expected_doc_ids": ["attendance_remote", "expense_travel"], "type": "multi_hop", "difficulty": "hard"}
+{"id": "rag-026", "question": "新员工试用期结束后，年假什么时候可以正常使用？", "expected_keywords": ["试用期", "转正", "年假"], "expected_doc_ids": ["onboarding", "hr_leave"], "type": "multi_hop", "difficulty": "medium"}
+{"id": "rag-027", "question": "公司食堂的午餐时间和菜单是怎么安排的？", "expected_keywords": [], "expected_doc_ids": [], "type": "unanswerable", "difficulty": "medium"}
+{"id": "rag-028", "question": "公司股票期权的行权价格和归属期是怎样规定的？", "expected_keywords": [], "expected_doc_ids": [], "type": "unanswerable", "difficulty": "medium"}
+{"id": "rag-029", "question": "员工班车经过哪些站点，早上几点发车？", "expected_keywords": [], "expected_doc_ids": [], "type": "unanswerable", "difficulty": "easy"}
+{"id": "rag-030", "question": "公司年会在什么时间举办，地点在哪里？", "expected_keywords": [], "expected_doc_ids": [], "type": "unanswerable", "difficulty": "easy"}

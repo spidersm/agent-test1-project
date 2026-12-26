@@ -4,11 +4,12 @@
 职责：
     把 ParsedDocument 切分、本地编码并写入 Qdrant：
     用 chunk_hash 做内容寻址，同一文档重复导入不重复写；
-    文档更新时只编码并写入变化块，删除失效旧块，元数据变化只更新 payload。
+    文档更新时只编码并写入变化块，删除失效旧块，元数据变化只更新 payload；
+    写入 owner_id / updated_at 两个 payload 字段，供 2.4 检索做权限与时间过滤。
 
 边界：
     不负责下载/加载文档（2.1）、不提供检索接口（2.4）、不写业务数据库；
-    不做权限过滤；连接与集合名由调用方注入。
+    只记录调用方给的 owner_id，不做权限判定；连接与集合名由调用方注入。
 
 依赖：
     qdrant-client；app.rag.embedder / splitter / models。
@@ -30,8 +31,12 @@ from app.rag.models import ParsedDocument
 from app.rag.splitter import Chunk, split_document
 
 DEFAULT_COLLECTION_NAME: Final[str] = "rag_chunks"
-# 更新文档时按 doc_id 过滤；source 供按文件过滤，后续权限/时间字段在对应步骤补。
-_PAYLOAD_KEYWORD_FIELDS: Final[tuple[str, ...]] = ("doc_id", "source")
+# 所有权为 public 的文档对所有已登录用户可见；也是 2.3 上传任务未传 owner 时的默认值。
+PUBLIC_OWNER_ID: Final[str] = "public"
+# 更新文档时按 doc_id 过滤；source 供按文件过滤，owner_id 供 2.4 权限过滤。
+_PAYLOAD_KEYWORD_FIELDS: Final[tuple[str, ...]] = ("doc_id", "source", "owner_id")
+# updated_at 是 Unix 秒，供 2.4 做时间范围过滤。
+_PAYLOAD_INTEGER_FIELDS: Final[tuple[str, ...]] = ("updated_at",)
 # scroll 每页条数；限制单次响应大小，同时按 next_page_offset 翻页取全量。
 _SCROLL_PAGE_SIZE: Final[int] = 256
 # upsert 每批点数；限制单次请求体大小。
@@ -152,14 +157,18 @@ class Indexer:
                     f"与编码器维度 {self._embedder.dimension} 不一致；建库后维度不可修改"
                 )
             existing_fields = set(info.payload_schema or {})
-            for field_name in _PAYLOAD_KEYWORD_FIELDS:
+            # 同时为关键字与整数过滤字段建索引
+            index_fields: list[tuple[str, models.PayloadSchemaType]] = [
+                (name, models.PayloadSchemaType.KEYWORD) for name in _PAYLOAD_KEYWORD_FIELDS
+            ] + [(name, models.PayloadSchemaType.INTEGER) for name in _PAYLOAD_INTEGER_FIELDS]
+            for field_name, field_schema in index_fields:
                 if field_name in existing_fields:
                     continue
                 try:
                     await self._client.create_payload_index(
                         collection_name=self._collection_name,
                         field_name=field_name,
-                        field_schema=models.PayloadSchemaType.KEYWORD,
+                        field_schema=field_schema,
                         wait=True,
                     )
                 except Exception:
@@ -203,11 +212,19 @@ class Indexer:
                 await asyncio.sleep(delay)
         raise RuntimeError("重试循环意外结束：既未返回也未抛出异常")
 
-    async def index_document(self, document: ParsedDocument) -> IndexResult:
+    async def index_document(
+        self,
+        document: ParsedDocument,
+        *,
+        owner_id: str = PUBLIC_OWNER_ID,
+        updated_at: int | None = None,
+    ) -> IndexResult:
         """把一份解析结果幂等写入 Qdrant。
 
         参数：
             document: 步骤 2.1 解析出的文档；使用 meta 与 blocks。
+            owner_id: 文档所有者；默认 "public" 表示公开文档；不能为空白。
+            updated_at: 版本更新时间（Unix 秒）；None 表示不写，时间过滤不会命中。
 
         返回：
             IndexResult，记录本次新增、复用、删除与 payload 更新的块数。
@@ -227,9 +244,13 @@ class Indexer:
             更新顺序为：先准备新向量，再删除失效旧点，最后写入新点。
         """
 
+        if not owner_id.strip():
+            raise ValueError("owner_id 不能为空")
         await self.ensure_collection()
         chunks = split_document(document)
-        new_points = self._build_new_points(document, chunks)
+        new_points = self._build_new_points(
+            document, chunks, owner_id=owner_id, updated_at=updated_at
+        )
         existing = await self._fetch_doc_points(document.meta.doc_id)
         existing_by_id = {str(point.id): point for point in existing}
 
@@ -303,12 +324,17 @@ class Indexer:
         self,
         document: ParsedDocument,
         chunks: list[Chunk],
+        *,
+        owner_id: str,
+        updated_at: int | None = None,
     ) -> list[tuple[str, Chunk, dict[str, Any]]]:
         """为每个 chunk 生成确定性点 ID 与 payload。
 
         参数：
             document: 解析结果，提供 doc_id 与元数据。
             chunks: 切分后的块，顺序即 chunk_index。
+            owner_id: 文档所有者，原样写入 payload；不做权限判定。
+            updated_at: 更新时间（Unix 秒）；None 时不写该字段。
 
         返回：
             (点 ID, chunk, payload) 三元组列表；点 ID 是 UUID 字符串。
@@ -332,6 +358,7 @@ class Indexer:
             )
             payload: dict[str, Any] = {
                 "doc_id": doc_id,
+                "owner_id": owner_id,
                 "title": document.meta.title,
                 "source": document.meta.source,
                 "version": document.meta.version,
@@ -341,6 +368,10 @@ class Indexer:
                 "chunk_hash": chunk.chunk_hash,
                 "text": chunk.text,
             }
+            # updated_at 只在调用方给出时写入：保持历史调用 payload 不变、重复导入仍幂等
+            if updated_at is not None:
+                # 统一存整数秒，避免浮点时间戳让范围查询边界不好解释
+                payload["updated_at"] = int(updated_at)
             result.append((point_id, chunk, payload))
         return result
 

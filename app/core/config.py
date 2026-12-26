@@ -183,6 +183,14 @@ class Settings(BaseSettings):
     # Celery worker 并发进程数；CPU 推理与 API 共享机器时不要开太大。
     ingest_worker_concurrency: int = Field(default=2, ge=1, le=16)
 
+    # ------------------------- 检索与重排 ---------------------------
+    # 向量召回条数：先多召回再由重排精排；太小漏召回，太大拖慢 CPU 重排。
+    rag_recall_top_k: int = Field(default=20, ge=1, le=100)
+    # 重排后进入上下文的条数。
+    rag_rerank_top_k: int = Field(default=5, ge=1, le=20)
+    # 相关概率阈值（sigmoid 后）：低于它视为“无相关内容”；靠评测集调整。
+    rag_relevance_threshold: float = Field(default=0.30, gt=0.0, lt=1.0)
+
     # FASTEMBED缓存目录
     fastembed_cache_path: str = Field(default=".cache/fastembed", min_length=1)
 
@@ -235,6 +243,10 @@ class Settings(BaseSettings):
             raise ValueError("REDIS_DB、CELERY_BROKER_DB、CELERY_RESULT_DB 必须使用三个不同的库")
         if self.ingest_time_limit_s <= self.ingest_soft_time_limit_s:
             raise ValueError("INGEST_TIME_LIMIT_S 必须大于 INGEST_SOFT_TIME_LIMIT_S")
+
+        # 8) 重排条数不能超过召回条数，否则永远凑不满
+        if self.rag_rerank_top_k > self.rag_recall_top_k:
+            raise ValueError("RAG_RERANK_TOP_K 不能大于 RAG_RECALL_TOP_K")
 
         return self
 

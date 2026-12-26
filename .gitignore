@@ -33,3 +33,6 @@ var/kb_uploads/
 
 # FASTEMBED模型权重
 .cache/
+
+# 本地临时报告
+evals/reports/
