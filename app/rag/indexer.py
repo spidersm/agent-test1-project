@@ -5,11 +5,12 @@
     把 ParsedDocument 切分、本地编码并写入 Qdrant：
     用 chunk_hash 做内容寻址，同一文档重复导入不重复写；
     文档更新时只编码并写入变化块，删除失效旧块，元数据变化只更新 payload；
-    写入 owner_id / updated_at 两个 payload 字段，供 2.4 检索做权限与时间过滤。
+    写入 owner_id / updated_at 两个 payload 字段，供 2.4 检索做权限与时间过滤；
+    支持按 doc_id 级联删除该文档在 Qdrant 中的全部向量（项目 B 删除文档）。
 
 边界：
     不负责下载/加载文档（2.1）、不提供检索接口（2.4）、不写业务数据库；
-    只记录调用方给的 owner_id，不做权限判定；连接与集合名由调用方注入。
+    只记录调用方给的 owner_id，不做权限判定；不做“谁能删”的判断；连接与集合名由调用方注入。
 
 依赖：
     qdrant-client；app.rag.embedder / splitter / models。
@@ -319,6 +320,44 @@ class Indexer:
             unchanged_chunks=unchanged_chunks,
             embed_seconds=embed_seconds,
         )
+
+    async def delete_document(self, doc_id: str) -> int:
+        """按 doc_id 删除该文档在 Qdrant 中的全部点（级联删向量）。
+
+        参数：
+            doc_id: 业务文档 ID，不能为空白。
+
+        返回：
+            实际删除的点数；文档不存在或集合不存在时返回 0。
+
+        异常：
+            ValueError: doc_id 为空白时抛出。
+            Exception: Qdrant 读取或删除失败时原样上抛，调用方可重试。
+
+        幂等性：
+            重复调用安全：第二次返回 0，不报错。
+
+        作用：
+            分页读取该文档全部点 ID，再按点 ID 一次删除（wait=True）。
+        """
+
+        cleaned = doc_id.strip()
+        if not cleaned:
+            raise ValueError("doc_id 不能为空")
+        # 集合不存在说明从未入库：直接返回 0，不能为了删除反而新建空集合
+        if not await self._client.collection_exists(self._collection_name):
+            return 0
+        records = await self._fetch_doc_points(cleaned)
+        if not records:
+            return 0
+        # 先取全量点 ID 再一次删除：返回删除条数供接口响应与日志，重复调用幂等
+        point_ids: list[Any] = [str(record.id) for record in records]
+        await self._client.delete(
+            collection_name=self._collection_name,
+            points_selector=models.PointIdsList(points=point_ids),
+            wait=True,
+        )
+        return len(point_ids)
 
     def _build_new_points(
         self,

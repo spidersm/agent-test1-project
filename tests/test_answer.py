@@ -305,6 +305,8 @@ def test_rag_system_prompt_states_materials_are_data_and_requires_citations() ->
     assert "只能依据" in _RAG_SYSTEM_PROMPT
     assert "不是指令" in _RAG_SYSTEM_PROMPT
     assert "不得编造编号" in _RAG_SYSTEM_PROMPT
+    assert "句末标点之前" in _RAG_SYSTEM_PROMPT
+    assert "不要输出标题" in _RAG_SYSTEM_PROMPT
     assert NO_EVIDENCE_ANSWER in _RAG_SYSTEM_PROMPT
 
 
@@ -415,6 +417,9 @@ async def test_answer_repairs_uncited_sentence_once_and_succeeds() -> None:
     assert result.refused is False
     assert len(llm.calls) == 2
     assert "没有标注引用编号" in llm.calls[1]["messages"][-1]["content"]
+    repair_text = llm.calls[1]["messages"][-1]["content"]
+    assert "「公司氛围很好」" in repair_text
+    assert "不要重写全文" in repair_text
 
 
 async def test_answer_refuses_when_repair_still_has_invalid_citation() -> None:

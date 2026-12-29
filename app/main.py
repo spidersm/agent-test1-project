@@ -36,10 +36,16 @@ from app.infra.mysql import check_mysql, create_mysql_engine
 from app.infra.qdrant import check_qdrant, create_qdrant
 from app.infra.redis import check_redis, create_redis
 from app.llm.client import DeepSeekClient
+from app.llm.keyring import KeyPurpose
 from app.llm.usage_store import UsageStore
 from app.middleware.request_id import RequestIDMiddleware
 from app.models import Base
 from app.observability.tracing import instrument_sqlalchemy, setup_tracing
+from app.rag.answer import RagAnswerer
+from app.rag.embedder import FastEmbedder
+from app.rag.indexer import Indexer
+from app.rag.reranker import FastReranker
+from app.rag.retriever import LLMQueryRewriter, Retriever
 from app.resilience.breaker import CircuitBreaker
 from app.resilience.drain import DrainController
 from app.resilience.lease import StreamLeaseManager
@@ -54,6 +60,28 @@ class AppInfo(BaseModel):
     name: str
     version: str
     env: str
+
+
+def _rag_key_purpose(settings: Settings) -> KeyPurpose:
+    """按运行环境选择 RAG 在线调用使用的 Key 用途。
+
+    参数：
+        settings: 应用配置，提供 app_env。
+
+    返回：
+        dev 环境用 DEV（学习期只开 dev 与 prod-batch），staging 用 STAGING，
+        其余用 ONLINE。
+
+    作用：
+        1.1 的取 Key 规则是“指定用途缺失时退回 standby”；学习期没有 online
+        与 standby，直接传 ONLINE 会因没有可用 Key 而失败。
+    """
+
+    if settings.app_env is AppEnv.DEV:
+        return KeyPurpose.DEV
+    if settings.app_env is AppEnv.STAGING:
+        return KeyPurpose.STAGING
+    return KeyPurpose.ONLINE
 
 
 # @asynccontextmanager负责将async def函数包装成「异步上下文管理器」。
@@ -99,6 +127,31 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     # 模型客户端同样惰性：内部只建连接池，第一次调用才连
     app.state.llm_client = DeepSeekClient(settings)
+
+    # RAG 组件：本地模型懒加载（构造不下载、不推理），第一次检索/重排才加载
+    rag_purpose = _rag_key_purpose(settings)
+    app.state.rag_embedder = FastEmbedder()
+    app.state.rag_reranker = FastReranker()
+    app.state.rag_indexer = Indexer(
+        app.state.qdrant,
+        app.state.rag_embedder,
+        collection_name=settings.rag_collection_name,
+    )
+    app.state.rag_retriever = Retriever(
+        app.state.qdrant,
+        app.state.rag_embedder,
+        app.state.rag_reranker,
+        collection_name=settings.rag_collection_name,
+        recall_top_k=settings.rag_recall_top_k,
+        rerank_top_k=settings.rag_rerank_top_k,
+        relevance_threshold=settings.rag_relevance_threshold,
+        rewriter=LLMQueryRewriter(app.state.llm_client, purpose=rag_purpose),
+    )
+    app.state.rag_answerer = RagAnswerer(
+        app.state.rag_retriever,
+        app.state.llm_client,
+        purpose=rag_purpose,
+    )
 
     # 韧性组件：熔断器、并发租约、停机控制器
     app.state.breaker = CircuitBreaker(
