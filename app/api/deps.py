@@ -73,7 +73,7 @@ async def get_current_user(
     异常：
         UnauthenticatedError: 没有令牌、scheme 不是 Bearer、令牌过期、签名无效或缺少 sub。
 
-    作用：
+    副作用：
         写入 request.state.user_id；创建 auth.verify child span。
     """
 

@@ -81,7 +81,7 @@ class TaskStatusStore:
         异常：
             ValueError: ttl_s <= 0 时抛出。
 
-        作用：
+        副作用：
             无网络 IO；首次读写才连接 Redis。
         """
 
@@ -138,7 +138,7 @@ class TaskStatusStore:
         异常：
             ValueError: retries < 0 时抛出。
 
-        作用：
+        副作用：
             写入 Redis Hash 并刷新 TTL；会整体覆盖任务状态字段。
         """
 
@@ -181,7 +181,7 @@ class TaskStatusStore:
         返回：
             无。
 
-        作用：
+        副作用：
             写入 Redis Hash 并刷新 TTL。
         """
 
@@ -206,7 +206,7 @@ class TaskStatusStore:
         异常：
             ValueError: 记录存在但字段损坏（无法解析 state/retries/updated_at）时抛出。
 
-        作用：
+        副作用：
             只读 Redis。
         """
 
@@ -251,7 +251,7 @@ class TaskStatusStore:
         返回：
             无。
 
-        作用：
+        副作用：
             LPUSH 一条 JSON 并 LTRIM(列表修剪) 保留最近 1000 条；死信列表无 TTL。
         """
 

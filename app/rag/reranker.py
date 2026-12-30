@@ -222,7 +222,7 @@ def _sigmoid(value: float) -> float:
     返回：
         sigmoid(value)，截断到 [_MIN_PROBABILITY, 1 - _MIN_PROBABILITY]。
 
-    作用：
+    副作用：
         纯函数，无副作用；分正负两支计算，避免 math.exp 越界（溢出抛 OverflowError）。
     """
 

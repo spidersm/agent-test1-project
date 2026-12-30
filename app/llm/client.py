@@ -142,7 +142,7 @@ class DeepSeekClient:
             settings: 应用配置，提供 base_url / model / 超时 / 重试次数。
             keyring: 可选注入，测试时可传入预置 Key 的 Keyring。
 
-        作用：
+        副作用：
             构造 AsyncOpenAI 时会创建 httpx 连接池；进程退出前应调用 aclose()。
         """
 
@@ -467,7 +467,7 @@ class DeepSeekClient:
         返回：
             OpenAI 兼容的 ChatCompletion 对象。
 
-        作用：
+        副作用：
             发起一次 HTTP 请求；SDK 的异常统一包装成 UpstreamFailureError，由 chat() 按类别处理。
         """
         # with_options：复用连接池，只替换鉴权头
@@ -637,7 +637,7 @@ def _set_llm_request_attributes(
     返回：
         无。
 
-    作用：
+    副作用：
         直接修改 span 属性；不修改请求本身。
 
     规则：
@@ -678,7 +678,7 @@ def _set_llm_response_attributes(
     返回：
         无。
 
-    作用：
+    副作用：
         直接修改 span 属性，不落库；成本落库由 usage_store 完成。
     """
 

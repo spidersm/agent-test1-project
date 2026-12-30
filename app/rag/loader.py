@@ -127,7 +127,7 @@ def load_document(
             或清洗后没有有效文本时抛出；调用方只需捕获这一种异常。
         ValueError: doc_id 或 version 去掉首尾空白后为空时抛出。
 
-    作用：
+    副作用：
         只读文件系统，不写文件、不写日志、不访问网络；相同输入得到相同输出。
         无共享可变状态，可在 Celery 多进程 worker 中并发调用。
     """
@@ -308,7 +308,7 @@ def _parse_pdf(file_path: Path) -> _RawParse:
             都没有可用文本（扫描件）时抛出；其他解析异常由 load_document
             统一收敛为 CORRUPTED。
 
-    作用：
+    副作用：
         只读文件。
     """
 
@@ -393,7 +393,7 @@ def _strip_running_lines(pages: list[list[str]]) -> list[list[str]]:
         - 同一行在至少 60% 页面的首尾出现才删除；
         - 纯页码行只删首尾区域内的，避免误删正文里的数字。
 
-    作用：
+    副作用：
         不修改入参列表，返回新列表。
     """
 
@@ -487,7 +487,7 @@ def _parse_docx(file_path: Path) -> _RawParse:
     异常：
         由 load_document 统一处理；本函数不主动抛 ParseError。
 
-    作用：
+    副作用：
         只读文件。
     """
 
@@ -598,7 +598,7 @@ def _push_heading(stack: list[tuple[int, str]], level: int, text: str) -> None:
     返回：
         无。
 
-    作用：
+    副作用：
         原地弹出同级与更深层级的旧标题，再压入新标题；
         因此下一个正文块拿到的路径总是当前章节的完整路径。
     """
@@ -656,7 +656,7 @@ def _parse_markdown(file_path: Path) -> _RawParse:
     异常：
         由 load_document 统一处理；非 UTF-8 文件会被上层归类为 CORRUPTED。
 
-    作用：
+    副作用：
         只读文件；每次解析新建解析器实例，避免解析状态跨文件共享。
     """
 

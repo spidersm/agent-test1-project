@@ -280,7 +280,7 @@ def get_settings() -> Settings:
     返回：
         Settings 单例。
 
-    作用：
+    副作用：
         第一次调用会读取环境变量与 .env；后续调用直接返回缓存。
         测试里用 get_settings.cache_clear() 重置。
 

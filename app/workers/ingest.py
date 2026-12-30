@@ -76,7 +76,7 @@ async def _build_runtime(settings: Settings, loop: asyncio.AbstractEventLoop) ->
         Exception: Qdrant 不可用、集合维度不一致、模型加载失败时上抛，
             由 worker 启动失败或任务重试处理。
 
-    作用：
+    副作用：
         连接 Qdrant/Redis（首次实际命令时）；创建 Qdrant 集合并预热模型。
     """
 
@@ -108,7 +108,7 @@ def _ensure_runtime() -> _WorkerRuntime:
     异常：
         Exception: 运行时初始化失败时上抛，不缓存半初始化状态。
 
-    作用：
+    副作用：
         首次调用创建事件循环并加载模型；之后复用。
 
     并发：
@@ -138,7 +138,7 @@ async def _close_runtime_async(runtime: _WorkerRuntime) -> None:
     返回：
         无。
 
-    作用：
+    副作用：
         关闭 Redis 与 Qdrant 客户端；不关闭事件循环（由调用方关闭）。
     """
 
@@ -152,7 +152,7 @@ def _close_runtime() -> None:
     返回：
         无。
 
-    作用：
+    副作用：
         关闭异步客户端并关闭事件循环；重复调用是安全的。
     """
 
@@ -179,7 +179,7 @@ def _on_worker_process_init(**_: Any) -> None:
     返回：
         无。
 
-    作用：
+    副作用：
         配置结构化日志；创建事件循环、连接客户端并预热模型；
         失败时让子进程启动失败。
     """
@@ -201,7 +201,7 @@ def _on_worker_process_shutdown(**_: Any) -> None:
     返回：
         无。
 
-    作用：
+    副作用：
         关闭 Redis/Qdrant 客户端与事件循环。
     """
 
@@ -239,7 +239,7 @@ async def ingest_document_core(
         ValueError: 参数/配置错误，例如集合维度不匹配。
         Exception: 编码或 Qdrant 的临时/未预期异常，由调用方决定是否重试。
 
-    作用：
+    副作用：
         更新 Redis 状态；读取上传文件；写入 Qdrant。
     """
 
@@ -326,7 +326,7 @@ async def _mark_pending_for_retry(
     返回：
         无。
 
-    作用：
+    副作用：
         写入 Redis 状态；保留上传文件以便下一次尝试。
     """
 
@@ -361,7 +361,7 @@ async def _finalize_failure(
     返回：
         无。
 
-    作用：
+    副作用：
         写入 Redis 状态并 LPUSH 死信列表。
     """
 
@@ -391,7 +391,7 @@ def _cleanup_upload(source_path: str, *, task_id: str, settings: Settings) -> No
     返回：
         无。
 
-    作用：
+    副作用：
         删除文件；如果父目录为空且不是上传根目录，也删除父目录。
 
     规则：
@@ -446,7 +446,7 @@ def ingest_document(
         ParseError: 永久解析错误，立即标记 failed 并写死信。
         Exception: 临时错误在重试次数内抛 Retry；耗尽后写 failed/死信并上抛。
 
-    作用：
+    副作用：
         读写 Redis 状态、读写文件、写 Qdrant；终结后删除上传文件。
     """
 

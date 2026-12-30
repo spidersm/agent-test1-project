@@ -56,7 +56,7 @@ class SessionStore:
         异常：
             ValueError: user_id 为空时抛出，防止写入 chat:user::session 这种共享命名空间。
 
-        作用：
+        副作用：
             无；构造时不会访问 Redis。
         """
 
@@ -97,7 +97,7 @@ class SessionStore:
         返回：
             无。
 
-        作用：
+        副作用：
             - 写入 List 并 LTRIM 到最近 N 条；
             - 刷新消息与元信息 TTL；
             - 更新会话索引的活跃时间。

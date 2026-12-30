@@ -72,7 +72,7 @@ def _rag_key_purpose(settings: Settings) -> KeyPurpose:
         dev 环境用 DEV（学习期只开 dev 与 prod-batch），staging 用 STAGING，
         其余用 ONLINE。
 
-    作用：
+    副作用：
         1.1 的取 Key 规则是“指定用途缺失时退回 standby”；学习期没有 online
         与 standby，直接传 ONLINE 会因没有可用 Key 而失败。
     """
@@ -97,7 +97,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     返回：
         异步上下文管理器（yield 前为启动逻辑，yield 后为关闭逻辑）。
 
-    作用：
+    副作用：
         - 启动：初始化日志、创建依赖客户端与模型客户端、必要时建表、注册就绪检查、
                 给引擎挂 SQL 埋点、创建限流器/熔断器/租约/停机控制器/用量仓库；
         - 关闭：先 drain 等在途流结束，再按创建的逆序释放客户端，避免连接泄漏，并 flush 追踪数据。
@@ -229,7 +229,7 @@ def create_app() -> FastAPI:
         中间件在路由之前注册
         异常处理器必须在应用开始接收请求前注册完毕，否则不会生效
 
-    作用：
+    副作用：
         追踪启用时会向 FastAPI 注入一层中间件，并修改全局 tracer provider。
 
     用工厂而不是直接写模块级 app，有两个好处：
@@ -275,7 +275,7 @@ def create_app() -> FastAPI:
 
         返回：
             服务名、版本、当前环境。
-        作用：
+        副作用：
             写一条 info 日志，用于验证日志与 trace 的 trace_id 是否一致。
         """
         # 根路径增加一条日志

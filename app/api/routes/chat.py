@@ -124,7 +124,7 @@ async def event_stream(
         3. usage 写入失败只记日志，不能阻止已经生成的回答；
         4. ttft 记第一个正文 delta；reasoning 只计字符，不通过 SSE 下发。
 
-    作用：
+    副作用：
         读取/写入 Redis 会话、写入 MySQL 用量；可能产生模型调用；
         修改传入 root span 的属性；关闭上游流。
     """

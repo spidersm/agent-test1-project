@@ -286,7 +286,7 @@ class Retriever:
         异常：
             ValueError: 任一参数越界时抛出；配置错误在构造点暴露。
 
-        作用：
+        副作用：
             构造时不做网络 IO、不加载模型、不访问 Qdrant。
         """
 
@@ -413,7 +413,7 @@ class Retriever:
         返回：
             Qdrant Filter；权限条件永远在 must 中，调用方无法绕过。
 
-        作用：
+        副作用：
             只构造查询对象，不发请求。
         """
 

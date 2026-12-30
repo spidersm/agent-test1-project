@@ -116,7 +116,7 @@ def _read_dataset(path: Path) -> list[Any]:
     异常：
         SystemExit: 某行格式非法、题数不对或 id 重复时抛出。
 
-    作用：
+    副作用：
         复用 2.4 的 EvalQuestion，保证两份评测脚本对 rag_v1.jsonl 的字段口径一致。
     """
 

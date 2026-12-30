@@ -69,7 +69,7 @@ def split_document(document: ParsedDocument) -> list[Chunk]:
         - 长度切分只在 section 内进行，不跨页、不跨标题；
         - 每个 chunk 的哈希由最终 text 计算，内容或标题变化都会产生新哈希。
 
-    作用：
+    副作用：
         无，纯函数；相同输入得到相同输出。
     """
 
@@ -127,7 +127,7 @@ def _append_section_chunks(
     返回：
         无。
 
-    作用：
+    副作用：
         原地修改 chunks；每个 chunk 的 chunk_index 取当前 chunks 长度。
     """
 

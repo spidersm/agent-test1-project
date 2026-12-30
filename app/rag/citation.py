@@ -187,7 +187,7 @@ def validate_citations(text: str, valid_indices: Iterable[int]) -> CitationCheck
     返回：
         CitationCheck；空文本时 valid / invalid / uncited 都是空、coverage 为 0.0。
 
-    作用：
+    副作用：
         无，纯函数。
     """
 
@@ -247,7 +247,7 @@ def _neutralize_citation_markers(text: str) -> str:
     返回：
         替换后的文本；不存在 [数字] 时原样返回。
 
-    作用：
+    副作用：
         防止文档内容伪造引用编号（例如正文里写 “[2]” 诱导模型误引第 2 条）。
         只影响送进 prompt 的副本，Citation.text 仍保存原文。
     """

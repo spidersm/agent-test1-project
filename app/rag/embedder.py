@@ -82,7 +82,7 @@ class FastEmbedder:
         异常：
             ValueError: batch_size 或 max_concurrency 小于等于 0 时抛出。
 
-        作用：
+        副作用：
             构造时不加载模型、不访问网络；首次 warmup / 编码时才加载模型。
         """
 
@@ -117,7 +117,7 @@ class FastEmbedder:
         返回：
             无。
 
-        作用：
+        副作用：
             首次调用会加载/下载模型；编码结果被丢弃，不写入 Qdrant。
             重复调用安全，但每次都会实际跑一次推理。
         """
@@ -136,7 +136,7 @@ class FastEmbedder:
         异常：
             RuntimeError: 模型返回的向量数量或维度不符合预期时抛出。
 
-        作用：
+        副作用：
             首次调用加载模型；CPU 推理在线程池执行，semaphore 限制同时推理数。
         """
 
@@ -162,7 +162,7 @@ class FastEmbedder:
             ValueError: query 为空白时抛出。
             RuntimeError: 模型返回的向量数量或维度不符合预期时抛出。
 
-        作用：
+        副作用：
             首次调用加载模型；CPU 推理在线程池执行。
         """
 
@@ -183,7 +183,7 @@ class FastEmbedder:
         异常：
             模型加载或下载失败时，异常原样向上抛出，由上层任务失败处理。
 
-        作用：
+        副作用：
             首次调用可能下载模型文件到 fastembed 缓存目录。
         """
 
@@ -211,7 +211,7 @@ class FastEmbedder:
         返回：
             向量列表，每条与输入一一对应。
 
-        作用：
+        副作用：
             无（模型内部可能维护 ONNX 会话状态）。
         """
 

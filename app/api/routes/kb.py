@@ -78,7 +78,7 @@ def _enqueue_ingest(
     异常：
         Exception: broker 不可用或序列化失败时由 Celery 抛出。
 
-    作用：
+    副作用：
         同步连接 Redis broker 并发送消息；调用方应放到线程里执行，避免阻塞事件循环。
     """
 
@@ -147,7 +147,7 @@ def _get_answerer(request: Request) -> RagAnswerer:
     异常：
         ServiceDegradedError: 应用没有初始化问答器（生命周期未执行或测试未注入）。
 
-    作用：
+    副作用：
         无网络 IO；不在请求里创建模型客户端。
     """
 
@@ -169,7 +169,7 @@ def _get_indexer(request: Request) -> Indexer:
     异常：
         ServiceDegradedError: 应用没有初始化索引器。
 
-    作用：
+    副作用：
         无网络 IO；构造 Indexer 时不连接 Qdrant。
     """
 
@@ -188,7 +188,7 @@ def _citation_out(citation: Citation) -> CitationOut:
     返回：
         CitationOut；heading_path 由元组转成列表以匹配 JSON 数组。
 
-    作用：
+    副作用：
         纯转换，不做业务判断。
     """
 
@@ -214,7 +214,7 @@ def _to_answer_response(result: AnswerResult) -> KbAnswerResponse:
     返回：
         KbAnswerResponse；failure 枚举转为字符串值，citations 转为列表。
 
-    作用：
+    副作用：
         纯转换，不做业务判断。
     """
 
@@ -265,7 +265,7 @@ async def upload_document(
         ServiceDegradedError: Redis 状态存储或 Celery 入队不可用。
         Unauthenticated: 缺少或无效的 Bearer token（依赖中抛出）。
 
-    作用：
+    副作用：
         在 KB_UPLOAD_DIR 下写文件；写 Redis pending 状态；发送 Celery 任务。
     """
 
@@ -415,7 +415,7 @@ async def query_knowledge_base(
         ServiceDegradedError: 问答器未初始化，或检索异常（已转统一 503）。
         AppError: 模型调用失败等业务异常原样上抛，由全局处理器转统一响应。
 
-    作用：
+    副作用：
         读 Qdrant、本地编码与重排、调用模型；不写库。
     """
 
@@ -471,7 +471,7 @@ async def delete_document(
         ServiceDegradedError: 索引器未初始化，或向量库异常（已转统一 503）。
         Unauthenticated: 缺少或无效的 Bearer token（依赖中抛出）。
 
-    作用：
+    副作用：
         从 Qdrant 集合删除该文档全部点；不影响其他文档。
     """
 

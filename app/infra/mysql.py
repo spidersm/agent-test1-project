@@ -59,7 +59,7 @@ def create_mysql_engine(settings: Settings) -> AsyncEngine:
     返回：
         AsyncEngine；构造时不会建立任何连接，第一次执行 SQL 才连。
 
-    作用：
+    副作用：
         无网络 IO；进程退出前必须调用 engine.dispose() 释放连接池。
     """
 

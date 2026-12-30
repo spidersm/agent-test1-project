@@ -152,7 +152,7 @@ class RagAnswerer:
         异常：
             ValueError: max_context_chars 不为 None 且 <= 0 时抛出。
 
-        作用：
+        副作用：
             构造时不做网络 IO、不加载模型。
         """
 
@@ -187,7 +187,7 @@ class RagAnswerer:
             ValueError: question 为空白时抛出（owner_id 等参数由检索器校验）。
             AppError: 模型调用失败（上游超时/降级/余额不足）时原样上抛，由调用方降级。
 
-        作用：
+        副作用：
             调用检索器（读 Qdrant、本地编码与重排）；调用 1–2 次模型接口（首次 + 最多 1 次修复）。
         """
 
@@ -257,7 +257,7 @@ class RagAnswerer:
             ValueError: question 为空白时抛出。
             AppError: 建流阶段失败（未产出任何文本前）时抛出。
 
-        作用：
+        副作用：
             与 answer() 相同的检索；调用一次流式模型接口。
         """
 

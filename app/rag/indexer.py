@@ -98,7 +98,7 @@ class Indexer:
         异常：
             ValueError: collection_name 为空白时抛出。
 
-        作用：
+        副作用：
             构造时不做网络 IO、不创建集合；首次 ensure_collection / index_document
             时才确保集合存在。
         """
@@ -121,7 +121,7 @@ class Indexer:
             ValueError: 已存在集合的向量维度与当前编码器不一致时抛出。
             Exception: Qdrant 创建集合或索引失败时原样上抛。
 
-        作用：
+        副作用：
             首次成功调用会创建 collection 与 payload 索引；成功后缓存就绪状态。
             集合维度建库后不可修改，因此维度不一致必须尽早失败。
         """
@@ -191,7 +191,7 @@ class Indexer:
         异常：
             UnexpectedResponse: 重试耗尽或遇到非瞬态错误时原样抛出。
 
-        作用：
+        副作用：
             等待新集合的 shard 完成初始化；仅重试包含
             "0 of 0 read operations failed" 的 500，不掩盖真实故障。
         """
@@ -235,7 +235,7 @@ class Indexer:
             RuntimeError: 编码器返回的向量数量与待编码块数不一致。
             Exception: Qdrant 或编码器失败时原样上抛，调用方任务可重试。
 
-        作用：
+        副作用：
             - 按 chunk_hash 对应的确定性 UUID 写入点；
             - 删除该文档已不存在于新版本的旧块；
             - 元数据变化但内容未变时只更新 payload，不重新编码。
@@ -337,7 +337,7 @@ class Indexer:
         幂等性：
             重复调用安全：第二次返回 0，不报错。
 
-        作用：
+        副作用：
             分页读取该文档全部点 ID，再按点 ID 一次删除（wait=True）。
         """
 
@@ -423,7 +423,7 @@ class Indexer:
         返回：
             所有匹配点的列表；没有时返回空列表。
 
-        作用：
+        副作用：
             只读 Qdrant；按 next_page_offset 翻页，避免大文档只读到第一页。
         """
 
