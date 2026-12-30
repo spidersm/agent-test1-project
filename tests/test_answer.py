@@ -184,7 +184,7 @@ class _FakeLLM:
         content = self._responses.pop(0)
         return ChatResult(
             content=content,
-            model="deepseek-chat",
+            model="deepseek-flash",
             key_alias="dev",
             usage=TokenUsage(prompt_tokens=10, completion_tokens=5),
             cost_cny=Decimal("0"),

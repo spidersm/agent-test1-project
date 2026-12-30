@@ -41,7 +41,7 @@ def _chat_result(content: str) -> ChatResult:
 
     return ChatResult(
         content=content,
-        model="deepseek-chat",
+        model="deepseek-flash",
         key_alias="dev",
         usage=TokenUsage(prompt_tokens=10, completion_tokens=5),
         cost_cny=0,
@@ -197,7 +197,7 @@ async def test_route_prepends_system_prompt_and_reports_version() -> None:
         fake,  # type: ignore[arg-type]
         payload,
         request_id="req_test",
-        model="deepseek-chat",
+        model="deepseek-flash",
     )
     first = await anext(generator)
     await anext(generator)  # 拿到第一个 delta，确保上游已被调用

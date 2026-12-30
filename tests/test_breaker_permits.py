@@ -63,11 +63,11 @@ class FakeLLM:
 
         if self._delay_s:
             await asyncio.sleep(self._delay_s)
-        yield StreamChunk(delta="ok", model="deepseek-chat", key_alias="dev")
+        yield StreamChunk(delta="ok", model="deepseek-flash", key_alias="dev")
         yield StreamChunk(
             finish_reason="stop",
             usage=TokenUsage(prompt_tokens=1, completion_tokens=1),
-            model="deepseek-chat",
+            model="deepseek-flash",
             key_alias="dev",
         )
 
@@ -225,7 +225,7 @@ async def test_cancelled_stream_releases_probe_without_counting_failure() -> Non
             fake,  # type: ignore[arg-type]
             payload,
             request_id="req_cancel_probe",
-            model="deepseek-chat",
+            model="deepseek-flash",
             breaker_permit=probe,
         )
         async for _ in generator:

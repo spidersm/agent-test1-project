@@ -7,7 +7,8 @@
     3) 从 usage 提取 token 与缓存命中，算出成本；
     4) 401 时自动切到备用 Key；
     5) 提供非流式 chat() 与流式 stream_chat()；chat 支持 JSON 模式；
-    6) 为流式调用创建 llm.chat generation span，读取 reasoning_content。
+    6) 为流式调用创建 llm.chat generation span，读取 reasoning_content；
+    7) 支持 Function Calling：透传 tools/tool_choice，并把响应里的 tool_calls 解析为 ToolCall。
 
 边界：
     不做 prompt 拼装（prompts.py）；不做熔断（resilience/breaker）；不做 SSE 编码（stream.py）；
@@ -107,6 +108,21 @@ class UpstreamFailureError(Exception):
         self.retry_after = retry_after
 
 
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """模型请求执行的一次工具调用。
+
+    Attributes:
+        id: 上游为本次调用分配的 ID；回传工具结果时原样放进 tool_call_id。
+        name: 工具名（对应请求里 tools[].function.name）。
+        arguments_json: 参数的 JSON 字符串原文；工具层负责解析并二次校验。
+    """
+
+    id: str
+    name: str
+    arguments_json: str
+
+
 @dataclass(frozen=True)
 class ChatResult:
     """一次非流式调用的结果。
@@ -118,6 +134,8 @@ class ChatResult:
         usage: token 用量。
         cost_cny: 本次调用成本（人民币）。
         latency_ms: 从发起到拿到的总耗时（毫秒）。
+        tool_calls: 模型请求执行的工具调用；普通文本回答或模型拒答时为空元组。
+            有工具调用时 content 通常为空字符串。
     """
 
     content: str
@@ -126,6 +144,7 @@ class ChatResult:
     usage: TokenUsage
     cost_cny: Decimal
     latency_ms: int
+    tool_calls: tuple[ToolCall, ...] = ()
 
 
 class DeepSeekClient:
@@ -191,6 +210,8 @@ class DeepSeekClient:
         purpose: KeyPurpose = KeyPurpose.ONLINE,
         temperature: float = 0.2,
         response_format: dict[str, str] | None = None,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> ChatResult:
         """发一次非流式对话请求。
 
@@ -199,9 +220,11 @@ class DeepSeekClient:
             purpose: 使用哪一类 Key；缺省用在线 Key。
             temperature: 采样温度，0–2；排障类场景用低温度。
             response_format: 可选，例如 {"type": "json_object"} 开启 JSON 模式。
+            tools: 可选，function calling 的工具定义列表（registry.openai_tools() 的返回值）。
+            tool_choice: 可选，"auto" / "none" / 指定工具名或对象，原样透传给上游。
 
         返回：
-            ChatResult，包含内容、用量、成本、耗时与 Key 别名。
+            ChatResult，包含内容、用量、成本、耗时、 Key 别名与 tool_calls（模型请求调用的工具）。
 
         异常：
             InvalidArgumentError: 上游返回 4xx（参数问题），不重试。
@@ -228,10 +251,19 @@ class DeepSeekClient:
             key = self._keyring.get(purpose)
 
             try:
-                completion = await asyncio.wait_for(
-                    self._request(key, messages, temperature, response_format),
-                    timeout=remaining,
-                )
+                # 不传工具时保持原调用形状：已有测试用假 _request 只接受前 4 个参数
+                if tools is None and tool_choice is None:
+                    request = self._request(key, messages, temperature, response_format)
+                else:
+                    request = self._request(
+                        key,
+                        messages,
+                        temperature,
+                        response_format,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                    )
+                completion = await asyncio.wait_for(request, timeout=remaining)
             except TimeoutError as exc:
                 # wait_for 到点：总预算耗尽，不再重试
                 last_error = exc
@@ -455,6 +487,9 @@ class DeepSeekClient:
         messages: Sequence[ChatCompletionMessageParam],
         temperature: float,
         response_format: dict[str, str] | None = None,
+        *,
+        tools: Sequence[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
     ) -> ChatCompletion:
         """用指定 Key 发一次非流式请求（不含重试）。
 
@@ -463,6 +498,8 @@ class DeepSeekClient:
             messages: 消息列表。
             temperature: 采样温度。
             response_format: 可选的响应格式，例如 {"type": "json_object"}。
+            tools: 可选的工具定义列表；None 表示普通对话。
+            tool_choice: 可选的工具选择策略，原样透传给上游。
 
         返回：
             OpenAI 兼容的 ChatCompletion 对象。
@@ -473,21 +510,22 @@ class DeepSeekClient:
         # with_options：复用连接池，只替换鉴权头
         client = self._client.with_options(api_key=key.secret)
 
-        try:
-            if response_format is None:
-                return await client.chat.completions.create(
-                    model=self._settings.deepseek_model,
-                    messages=list(messages),
-                    temperature=temperature,
-                )
-
+        kwargs: dict[str, Any] = {
+            "model": self._settings.deepseek_model,
+            "messages": list(messages),
+            "temperature": temperature,
+        }
+        if response_format is not None:
             # JSON 模式：让上游保证输出是合法 JSON 对象，字段仍由 Pydantic 校验
-            return await client.chat.completions.create(
-                model=self._settings.deepseek_model,
-                messages=list(messages),
-                temperature=temperature,
-                response_format=cast("Any", response_format),
-            )
+            kwargs["response_format"] = response_format
+        if tools is not None:
+            kwargs["tools"] = list(tools)
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
+
+        try:
+            # 可选参数是按需拼进 kwargs 的，SDK 的重载类型无法静态描述，交给运行时校验
+            return cast(ChatCompletion, await client.chat.completions.create(**cast("Any", kwargs)))
         except openai.AuthenticationError as exc:
             raise UpstreamFailureError(FailureKind.AUTH, status=401) from exc
         except openai.RateLimitError as exc:
@@ -604,7 +642,10 @@ class DeepSeekClient:
         if not completion.choices:
             raise ServiceDegradedError("模型返回为空")
 
-        content = completion.choices[0].message.content or ""
+        message = completion.choices[0].message
+        content = message.content or ""
+        # 工具调用与文本可能同时存在；没有工具调用时 _to_tool_calls 返回空元组
+        tool_calls = _to_tool_calls(message.tool_calls)
         usage = _to_token_usage(completion.usage)
         cost = estimate_cost(completion.model, usage)
 
@@ -615,7 +656,43 @@ class DeepSeekClient:
             usage=usage,
             cost_cny=cost,
             latency_ms=int((time.perf_counter() - started) * 1000),
+            tool_calls=tool_calls,
         )
+
+
+def _to_tool_calls(raw_calls: Sequence[object] | None) -> tuple[ToolCall, ...]:
+    """把 SDK 响应里的 tool_calls 转成项目的 ToolCall 元组。
+
+    参数：
+        raw_calls: completion.choices[0].message.tool_calls；没有工具调用时为 None。
+
+    返回：
+        ToolCall 元组；没有工具调用时为空元组，类型不是 function 的调用被跳过。
+
+    异常：
+        无；字段缺失时用空串兜底，不因为上游多返回字段而整体失败。
+
+    作用：
+        只接受 type=function 的调用（上游可能新增自定义工具调用类型）；
+        用 model_dump 取字段，避免 SDK 联合类型收窄随版本变化失效。
+    """
+    # [新增 L692-L708] 新增工具调用解析函数(2/2) --modifies
+    if not raw_calls:
+        return ()
+    calls: list[ToolCall] = []
+    for item in raw_calls:
+        data = cast("Any", item).model_dump()
+        if data.get("type") != "function":
+            continue
+        function = data.get("function") or {}
+        calls.append(
+            ToolCall(
+                id=str(data.get("id", "")),
+                name=str(function.get("name", "")),
+                arguments_json=str(function.get("arguments", "")),
+            )
+        )
+    return tuple(calls)
 
 
 # 新增流式生成埋点辅助函数

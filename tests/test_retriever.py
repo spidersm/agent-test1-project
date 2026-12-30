@@ -239,7 +239,7 @@ class _FakeLLMClient:
             raise self.error
         return ChatResult(
             content=self.content,
-            model="deepseek-chat",
+            model="deepseek-flash",
             key_alias="dev",
             usage=TokenUsage(prompt_tokens=10, completion_tokens=5),
             cost_cny=Decimal("0"),

@@ -224,7 +224,7 @@ async def test_disconnect_closes_upstream_stream() -> None:
         fake,  # type: ignore[arg-type]
         payload,
         request_id="req_test",
-        model="deepseek-chat",
+        model="deepseek-flash",
     )
 
     # 取到 meta 与第一个 delta 后主动关闭，模拟客户端断开
@@ -248,7 +248,7 @@ async def test_disconnect_mid_stream_via_cancel() -> None:
             fake,  # type: ignore[arg-type]
             payload,
             request_id="req_test",
-            model="deepseek-chat",
+            model="deepseek-flash",
         )
         async for _ in generator:
             pass

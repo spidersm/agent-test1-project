@@ -56,7 +56,7 @@ async def _record(
         user_id=user_id,
         request_id=request_id,
         session_id="sess-test-0001",
-        model="deepseek-chat",
+        model="deepseek-flash",
         key_alias="online",
         usage=TokenUsage(prompt_tokens=10, completion_tokens=5, cache_hit_tokens=2),
         cost_cny=cost,

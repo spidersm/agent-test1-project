@@ -78,11 +78,11 @@ class _FakeLLM:
     ) -> AsyncGenerator[StreamChunk, None]:
         """返回一小段回答。"""
 
-        yield StreamChunk(delta="ok", model="deepseek-chat", key_alias="dev")
+        yield StreamChunk(delta="ok", model="deepseek-flash", key_alias="dev")
         yield StreamChunk(
             finish_reason="stop",
             usage=TokenUsage(prompt_tokens=1, completion_tokens=1),
-            model="deepseek-chat",
+            model="deepseek-flash",
             key_alias="dev",
         )
 
