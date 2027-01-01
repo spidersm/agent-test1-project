@@ -4,7 +4,8 @@
 覆盖：
     1) 初始状态与构建参数校验；
     2) 无需工具的直答；
-    3) 需要两次工具调用（kb_search → todo_create）的完整 ReAct 循环；
+# [修改 L7-L8] 更新写操作审批说明 --modifies
+    3) 需要两次工具调用（kb_search → todo_create）的完整 ReAct 循环（写操作经审批后继续）；
     4) 工具返回参数错误后，模型基于错误信息改参数重试；
     5) 达到 max_steps 时返回固定“未能完成”回答且不再执行工具；
     6) 静态中断（interrupt_before_tools）后同一 thread_id 续跑；
@@ -24,6 +25,9 @@ from typing import Any
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
+
+# [新增 L28-L29] 导入 Command --modifies
+from langgraph.types import Command
 
 from app.agent.graph import build_agent_graph, build_thread_config
 from app.agent.state import (
@@ -247,9 +251,20 @@ async def test_graph_runs_two_tool_calls_then_finishes() -> None:
     graph = build_agent_graph(registry, llm, checkpointer=InMemorySaver(), purpose=KeyPurpose.DEV)
     config = _config("thread-two-tools")
 
-    result = await graph.ainvoke(
+    # [修改 L257-L258] 先暂停在审批节点 --modifies
+    await graph.ainvoke(
         initial_agent_state("帮我查年假天数并建个待办", owner_id="demo"), config=config
     )
+    # [新增 L261-L270] 补充审批中断断言 --modifies
+
+    # 3.3 起写操作（todo_create）必须在执行前过审批节点：第一次 ainvoke 停在审批
+    pending = await graph.aget_state(config)
+    assert pending.next == ("approval",)
+    assert pending.values["tools_used"] == ["kb_search"]
+    assert len(llm.calls) == 2
+    assert await store.list_for_owner("demo") == []
+
+    result = await graph.ainvoke(Command(resume={"approved": True}), config=config)
 
     assert result["status"] == AgentStatus.COMPLETED.value
     assert result["final_answer"] == "年假 5 天，已为你创建待办。"

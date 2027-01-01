@@ -2,12 +2,13 @@
 
 职责：
     读取配置、装配中间件与异常处理器、创建依赖客户端与用量仓库、
+    装配 Agent 图（工具注册表、审计仓库、长期记忆、官方 Redis 8 检查点）、
     注册就绪检查、初始化追踪、挂载路由、管理生命周期（含优雅停机）。
 边界：
     不写业务逻辑；不建立数据库连接（客户端是惰性的，生命周期里只做必要的建表）。
 依赖：
     app.core.*、app.infra.*、app.observability.*、app.middleware.*、app.resilience.*、
-    app.api.routes.*、app.llm.usage_store、app.models。
+    app.api.routes.*、app.agent.*、app.llm.usage_store、app.models。
 """
 
 # 让 Python 3.7～3.10 下的类型注解全部变成惰性字符串，从而避免：
@@ -17,12 +18,21 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
+from urllib.parse import quote
 
 from fastapi import FastAPI
+from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from pydantic import BaseModel
 
+from app.agent.approval import AuditStore
+from app.agent.graph import build_agent_graph
+from app.agent.memory import UserMemoryService
+from app.agent.tools.kb_search import register_kb_search
+from app.agent.tools.registry import ToolRegistry
+from app.agent.tools.todo_create import InMemoryTodoStore, register_todo_create
+from app.api.routes.agent import router as agent_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.chat import router as chat_router
 from app.api.routes.health import router as health_router
@@ -84,6 +94,29 @@ def _rag_key_purpose(settings: Settings) -> KeyPurpose:
     return KeyPurpose.ONLINE
 
 
+# 新增检查点 URL 函数
+def _agent_redis_url(settings: Settings) -> str:
+    """构造官方 AsyncRedisSaver 使用的 Redis URL。
+
+    参数：
+        settings: 应用配置，提供 redis_host / redis_port / redis_password / redis_db。
+
+    返回：
+        redis://[:password@]host:port/db 形式的 URL；密码为空时省略认证段。
+
+    异常：
+        无。
+
+    作用：
+        检查点与业务共用同一个 Redis 库（键前缀为 checkpoint*，互不冲突）；
+        返回值可能含密码，只传给 saver，禁止打印或写日志。
+    """
+
+    password = settings.redis_password.get_secret_value()
+    auth = f":{quote(password, safe='')}@" if password else ""
+    return f"redis://{auth}{settings.redis_host}:{settings.redis_port}/{settings.redis_db}"
+
+
 # @asynccontextmanager负责将async def函数包装成「异步上下文管理器」。
 # 不加这个装饰器，lifespan接收的会是一个异步上下文管理器对象，而非所需的async def函数
 # @asynccontextmanager：把"启动前 / 关闭后"的两段逻辑包成异步上下文管理器；
@@ -99,8 +132,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     副作用：
         - 启动：初始化日志、创建依赖客户端与模型客户端、必要时建表、注册就绪检查、
-                给引擎挂 SQL 埋点、创建限流器/熔断器/租约/停机控制器/用量仓库；
-        - 关闭：先 drain 等在途流结束，再按创建的逆序释放客户端，避免连接泄漏，并 flush 追踪数据。
+                给引擎挂 SQL 埋点、创建限流器/熔断器/租约/停机控制器/用量仓库，
+                并装配 Agent 图与 Redis 8 检查点；
+        - 关闭：先 drain 等在途流结束，再按创建的逆序释放客户端与检查点连接，
+                避免连接泄漏，并 flush 追踪数据。
     启动时：把配置挂到 app.state（后续依赖注入从这里取），初始化全局日志管道，并打印一次运行环境。
     关闭时：留一条日志，方便确认优雅停机是否生效。
 
@@ -176,6 +211,47 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     )
     app.state.usage_store = UsageStore(app.state.mysql)
 
+    # 装配 Agent 图与检查点
+    # 审批审计与长期记忆：引擎 / 客户端都是惰性的，构造不产生 IO
+    app.state.agent_audit = AuditStore(app.state.mysql)
+    app.state.agent_memory = UserMemoryService(
+        app.state.mysql,
+        app.state.qdrant,
+        app.state.rag_embedder,
+        collection_name=settings.agent_memory_collection,
+        top_k=settings.agent_memory_top_k,
+    )
+
+    # Agent 工具注册表：只读 kb_search + 写操作 todo_create（todo 目前仍是进程内存储）
+    tool_registry = ToolRegistry()
+    register_kb_search(tool_registry, app.state.rag_retriever)
+    app.state.todo_store = InMemoryTodoStore()
+    register_todo_create(tool_registry, app.state.todo_store)
+    app.state.tool_registry = tool_registry
+
+    # Agent 检查点：官方 AsyncRedisSaver 依赖 Redis 8 内置的 RedisJSON 与 RediSearch；
+    # AsyncExitStack 负责停机时按逆序关闭 saver 自己创建的 Redis 连接
+    agent_exit_stack = AsyncExitStack()
+    app.state.agent_exit_stack = agent_exit_stack
+    if settings.app_env is not AppEnv.TEST:
+        checkpointer = await agent_exit_stack.enter_async_context(
+            AsyncRedisSaver.from_conn_string(
+                _agent_redis_url(settings),
+                ttl={
+                    "default_ttl": settings.agent_checkpoint_ttl_minutes,
+                    "refresh_on_read": True,
+                },
+            )
+        )
+        app.state.agent_graph = build_agent_graph(
+            tool_registry,
+            app.state.llm_client,
+            checkpointer=checkpointer,
+            audit_store=app.state.agent_audit,
+            purpose=rag_purpose,
+            max_steps=settings.agent_max_steps,
+        )
+
     # SQL 埋点必须等引擎创建之后再挂
     tracer_provider = app.state.tracer_provider
     if tracer_provider is not None:
@@ -205,6 +281,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("drain_finished", drained=drained, active=app.state.drain.active)
 
     # 逆序释放：后创建的先关，避免关闭过程中的调用依赖已关闭的资源
+    await app.state.agent_exit_stack.aclose()
     await app.state.llm_client.aclose()
     await app.state.qdrant.close()
     await app.state.redis.aclose()
@@ -264,6 +341,8 @@ def create_app() -> FastAPI:
     application.include_router(chat_router)
     # 知识库路由
     application.include_router(kb_router)
+    # Agent路由
+    application.include_router(agent_router)
 
     # 追踪必须在应用开始接收请求前初始化：instrument_app 会给应用加中间件。
     # 放在最后注册，让它成为最外层中间件，span 才能覆盖整个请求。

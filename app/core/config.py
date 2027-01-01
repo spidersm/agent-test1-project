@@ -194,6 +194,16 @@ class Settings(BaseSettings):
     # FASTEMBED缓存目录
     fastembed_cache_path: str = Field(default=".cache/fastembed", min_length=1)
 
+    # ------------------------------ Agent ------------------------------
+    # 单轮最多决策步数：总纲项目 C“单轮最多 6 步，超限有兜底”。
+    agent_max_steps: int = Field(default=6, ge=1, le=20)
+    # 检查点 TTL（分钟）：默认 7 天；总纲要求中断 10 分钟后仍可恢复，留足余量。
+    agent_checkpoint_ttl_minutes: int = Field(default=10080, ge=10, le=43200)
+    # 长期记忆召回条数：偏好是短句，3 条足够，太多会挤占上下文。
+    agent_memory_top_k: int = Field(default=3, ge=1, le=10)
+    # 长期记忆向量集合名：建库后不要随意改，否则旧偏好留在旧集合。
+    agent_memory_collection: str = Field(default="agent_user_memory", min_length=1, max_length=64)
+
     @model_validator(mode="after")
     def _validate(self) -> Settings:
         """跨字段校验：数值关系 + 当前环境必需的 Key。"""

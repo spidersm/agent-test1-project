@@ -7,15 +7,16 @@
         把返回文本 / tool_calls 写回 State，并在达到 max_steps 时写入固定“未能完成”回答与终态；
     make_tools_node：取最后一条 AIMessage 的 tool_calls，用 ToolRegistry.execute_calls 执行，
         把结果转成 ToolMessage 写回 State 并累计 tools_used；
-    route_after_agent：终态（completed / max_steps）走 END，否则走 tools 继续 ReAct 循环。
+    route_after_agent：终态（completed / max_steps）走 END；含需审批工具走 approval，
+        否则走 tools 继续 ReAct 循环。
 
 边界：
-    不做图结构与编译（graph.py）；不做审批拦截（3.3 在 tools 执行前按 ToolTier 中断）；
+    不做图结构与编译（graph.py）；审批中断本身在 approval.py，本文件只消费审批决定；
     不解析复杂多模态消息内容（本图只产生纯文本消息）；不持久化状态（由 checkpointer 负责）。
 
 依赖：
-    langchain_core.messages、openai.types.chat、app.agent.state、app.agent.tools.registry、
-    app.llm.client / keyring / prompts、app.core.logging。
+    langchain_core.messages、openai.types.chat、app.agent.approval、app.agent.state、
+    app.agent.tools.registry、app.llm.client / keyring / prompts、app.core.logging。
 """
 
 from __future__ import annotations
@@ -28,7 +29,8 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemM
 from langgraph.graph import END
 from openai.types.chat import ChatCompletionMessageParam
 
-from app.agent.state import AgentState, AgentStatus, max_steps_answer
+from app.agent.approval import last_tool_calls, rejection_tool_content, requires_approval
+from app.agent.state import APPROVAL_REJECTED, AgentState, AgentStatus, max_steps_answer
 from app.agent.tools.registry import ToolContext, ToolRegistry
 from app.core.logging import get_logger
 from app.llm.client import DeepSeekClient, ToolCall
@@ -96,7 +98,7 @@ def make_agent_node(
             把模型的 tool_calls 原样放进 AIMessage（LangChain 格式）供 tools 节点读取。
         """
 
-        openai_messages = _build_openai_messages(state["messages"])
+        openai_messages = _build_openai_messages(state["messages"], state.get("memory_context", ""))
         result = await llm.chat(
             openai_messages,
             purpose=purpose,
@@ -155,7 +157,16 @@ def make_agent_node(
             tool_call_count=len(result.tool_calls),
             key_alias=result.key_alias,
         )
-        return {"messages": [reply], "steps": steps}
+
+        # 本轮工具调用里只要含 WRITE / DANGEROUS，路由就先进审批节点等人工决定
+        needs_approval = any(requires_approval(registry, call.name) for call in result.tool_calls)
+        return {
+            "messages": [reply],
+            "steps": steps,
+            "needs_approval": needs_approval,
+            "approval": "",
+            "approval_reason": "",
+        }
 
     return agent_node
 
@@ -184,32 +195,52 @@ def make_tools_node(registry: ToolRegistry) -> ToolsNode:
 
         返回：
             状态更新：messages 追加每个工具调用对应的 ToolMessage；
-            tools_used 追加本轮执行的工具名列表（由 operator.add 拼接）。
+            tools_used 追加本轮执行的工具名列表（由 operator.add 拼接）；
+            审批被拒时 tools_used 不追加，并清空 needs_approval / approval 字段。
 
         异常：
             ValueError: owner_id 为空白时由 ToolContext 抛出（初始状态已校验，正常不会触发）。
 
         作用：
-            保证 tool_calls 与 ToolMessage 一一对应，模型下一轮才能正确读取结果。
+            保证 tool_calls 与 ToolMessage 一一对应，模型下一轮才能正确读取结果；
+            若 state.approval 为 rejected，本轮全部调用都不执行，统一回传拒绝消息。
         """
 
-        last_ai: AIMessage | None = None
-        for message in reversed(state["messages"]):
-            if isinstance(message, AIMessage):
-                last_ai = message
-                break
-        if last_ai is None or not last_ai.tool_calls:
+        tool_calls = last_tool_calls(state["messages"])
+        if not tool_calls:
             logger.warning("agent_tools_node_no_tool_calls")
             return {}
 
         context = ToolContext(owner_id=state["owner_id"], request_id=state["request_id"])
+
+        if state.get("approval") == APPROVAL_REJECTED:
+            # 审批被拒：整轮调用都不执行（含同轮只读调用），避免“半个计划”留下不一致状态
+            rejected_content = rejection_tool_content(state.get("approval_reason") or "")
+            rejected_messages = [
+                ToolMessage(
+                    content=rejected_content,
+                    tool_call_id=str(tool_call.get("id") or ""),
+                )
+                for tool_call in tool_calls
+            ]
+            logger.info(
+                "agent_tools_node_rejected",
+                tool_names=[str(tool_call["name"]) for tool_call in tool_calls],
+            )
+            return {
+                "messages": rejected_messages,
+                "needs_approval": False,
+                "approval": "",
+                "approval_reason": "",
+            }
+
         calls = [
             ToolCall(
                 id=str(tool_call.get("id") or ""),
                 name=str(tool_call["name"]),
                 arguments_json=json.dumps(_ensure_dict(tool_call.get("args")), ensure_ascii=False),
             )
-            for tool_call in last_ai.tool_calls
+            for tool_call in tool_calls
         ]
         results = await registry.execute_calls(calls, context=context)
         tool_messages = [
@@ -217,7 +248,13 @@ def make_tools_node(registry: ToolRegistry) -> ToolsNode:
         ]
         tool_names = [result.tool_name for result in results]
         logger.info("agent_tools_node_executed", tool_names=tool_names)
-        return {"messages": tool_messages, "tools_used": tool_names}
+        return {
+            "messages": tool_messages,
+            "tools_used": tool_names,
+            "needs_approval": False,
+            "approval": "",
+            "approval_reason": "",
+        }
 
     return tools_node
 
@@ -229,7 +266,8 @@ def route_after_agent(state: AgentState) -> str:
         state: 当前图状态；读取 status。
 
     返回：
-        END（"__end__"）表示本次运行结束；"tools" 表示继续执行工具调用。
+        END（"__end__"）表示本次运行结束；"approval" 表示先进入审批节点；
+        "tools" 表示直接执行工具调用。
 
     异常：
         无。
@@ -240,14 +278,24 @@ def route_after_agent(state: AgentState) -> str:
 
     if state["status"] in {AgentStatus.COMPLETED.value, AgentStatus.MAX_STEPS.value}:
         return str(END)
+
+    # 含 WRITE / DANGEROUS 工具调用的轮次必须先过审批节点（interrupt 等待人工决定）
+    if state.get("needs_approval"):
+        return "approval"
+
     return "tools"
 
 
-def _build_openai_messages(messages: Sequence[AnyMessage]) -> list[ChatCompletionMessageParam]:
+def _build_openai_messages(
+    messages: Sequence[AnyMessage],
+    memory_context: str = "",
+) -> list[ChatCompletionMessageParam]:
     """把 LangChain 消息列表转成 DeepSeekClient.chat 需要的 OpenAI 消息格式。
 
     参数：
         messages: 图状态里的消息序列（HumanMessage / AIMessage / ToolMessage / SystemMessage）。
+        memory_context: 长期记忆渲染文本（可为空串）；非空时追加在 system prompt 末尾，
+            放在固定规则之后，不破坏前缀缓存。
 
     返回：
         OpenAI ChatCompletionMessageParam 列表：第一条固定是 system prompt，
@@ -258,10 +306,16 @@ def _build_openai_messages(messages: Sequence[AnyMessage]) -> list[ChatCompletio
 
     作用：
         LangGraph 用 LangChain 消息做状态归约，而 3.1 的客户端只认 OpenAI 字典，
-        这里是两种消息模型之间唯一的转换点。
+        这里是两种消息模型之间唯一的转换点；长期记忆只作为附在末尾的参考数据。
     """
 
-    converted: list[dict[str, Any]] = [{"role": "system", "content": _AGENT_SYSTEM_PROMPT}]
+    # 记忆放在固定 system 规则之后：前缀保持不变命中缓存，同时明确它是“参考数据”
+    system_content = (
+        f"{_AGENT_SYSTEM_PROMPT}\n\n{memory_context}"
+        if memory_context.strip()
+        else _AGENT_SYSTEM_PROMPT
+    )
+    converted: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
     for message in messages:
         if isinstance(message, HumanMessage):
             converted.append({"role": "user", "content": _text_of(message)})

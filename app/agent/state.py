@@ -2,7 +2,8 @@
 """Agent 状态机共享的 State 定义、状态枚举与初始状态工厂。
 
 职责：
-    定义 LangGraph 在图节点之间传递的 AgentState（messages / 身份 / 步数 / 终态 / 工具轨迹）；
+    定义 LangGraph 在图节点之间传递的 AgentState（messages / 身份 / 步数 / 终态 / 工具轨迹 /
+    审批与长期记忆上下文字段）；
     提供状态取值枚举 AgentStatus 与初始状态构造函数 initial_agent_state。
 
 边界：
@@ -32,6 +33,10 @@ MAX_STEPS_ANSWER_TEMPLATE: Final[str] = (
     "未能完成：已达到最大步数限制（{max_steps} 步），请缩小问题范围或补充信息后重试。"
 )
 
+# 审批决定的两种取值（写入 AgentState.approval）：审批节点写入，tools 节点消费后清空
+APPROVAL_APPROVED: Final[str] = "approved"
+APPROVAL_REJECTED: Final[str] = "rejected"
+
 
 class AgentStatus(StrEnum):
     """一次 Agent 运行的状态取值（写入 AgentState.status，按字符串持久化）。"""
@@ -53,6 +58,11 @@ class AgentState(TypedDict):
         status: 运行状态，取值见 AgentStatus（字符串存储，便于 Redis 序列化）。
         final_answer: 终态回答文本；未结束时为空字符串。
         tools_used: 本轮已执行的工具名列表；由 operator.add 拼接，便于测试与观测。
+        thread_id: 带用户归属的线程 ID（user_id:thread_id）；服务端写入，用于审计与续跑。
+        memory_context: 长期记忆渲染文本（可为空串）；agent 节点附在 system prompt 末尾。
+        needs_approval: 本轮 tool_calls 是否含需审批工具（agent 节点写入，路由据此进审批节点）。
+        approval: 审批决定："" 未决 / approved / rejected（审批节点写入，tools 节点清空）。
+        approval_reason: 审批原因（脱敏后），可为空串。
     """
 
     messages: Annotated[list[AnyMessage], add_messages]
@@ -63,6 +73,11 @@ class AgentState(TypedDict):
     status: str
     final_answer: str
     tools_used: Annotated[list[str], operator.add]
+    thread_id: str
+    memory_context: str
+    needs_approval: bool
+    approval: str
+    approval_reason: str
 
 
 def max_steps_answer(max_steps: int) -> str:
@@ -91,6 +106,8 @@ def initial_agent_state(
     *,
     owner_id: str,
     request_id: str | None = None,
+    thread_id: str = "",
+    memory_context: str = "",
     max_steps: int = AGENT_MAX_STEPS,
 ) -> AgentState:
     """构造一次图运行的初始状态。
@@ -99,11 +116,14 @@ def initial_agent_state(
         question: 用户问题，去空白后不能为空。
         owner_id: 当前用户 ID，去空白后不能为空；只由服务端传入。
         request_id: 可选的请求 ID，用于把工具上下文与日志/trace 关联起来。
+        thread_id: 带用户归属的线程 ID；离线单测可留空串。
+        memory_context: 长期记忆渲染文本；没有长期记忆时留空串。
         max_steps: 最大决策步数，默认 AGENT_MAX_STEPS（6），必须 >= 1。
 
     返回：
         完整的 AgentState 字典：messages 只含一条 HumanMessage，steps=0，
-        status=running，final_answer 为空串，tools_used 为空列表。
+        status=running，final_answer 为空串，tools_used 为空列表；
+        审批字段取默认值（needs_approval=False、approval 与 approval_reason 为空串）。
 
     异常：
         ValueError: question 或 owner_id 去空白后为空，或 max_steps < 1 时抛出。
@@ -129,4 +149,9 @@ def initial_agent_state(
         "status": AgentStatus.RUNNING.value,
         "final_answer": "",
         "tools_used": [],
+        "thread_id": thread_id.strip(),
+        "memory_context": memory_context,
+        "needs_approval": False,
+        "approval": "",
+        "approval_reason": "",
     }
